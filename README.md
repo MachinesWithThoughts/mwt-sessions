@@ -4,7 +4,7 @@ A local terminal browser for saved Codex, Claude Code, OpenCode, OMP, and Cline
 sessions. Search and sort metadata, inspect recorded working directories, export
 lists, or resume a selected session with its installed CLI.
 
-Current version: `v00.00.07`.
+Current version: `v00.00.08`.
 
 ## Homebrew installation
 
@@ -65,7 +65,7 @@ The tests use temporary fixture stores, not real session stores or network acces
 
 ## Example sessions
 
-![Session browser showing Codex, Claude Code, OpenCode, OMP, and Cline sessions with provider colors and emoji task titles](docs/screenshots/sessions.png)
+![Session browser showing Codex, Claude Code, OpenCode, OMP, and Cline sessions with provider colors, origin labels, and emoji task titles](docs/screenshots/sessions.png)
 
 Browse by tool, project, or task:
 
@@ -85,6 +85,15 @@ Missing stores are normal and produce no sessions. By default, the app shows
 active, non-subagent sessions, newest first. `--all` includes archived sessions;
 `--include-subagents` includes subagents. These are saved sessions, not a list of
 currently running processes.
+
+## Session origin
+
+The `Origin` column reports `CLI`, `Desktop`, `IDE`, `SDK`, or `Unknown` using
+explicit provider metadata: Codex `source`/`originator`, Claude Code `entrypoint`,
+and Cline `source` when recorded. OpenCode, OMP, and older records without an
+explicit field show `Unknown`; the app never guesses from titles, directories, or
+installed applications. Origin is included in the details pane, search, sorting,
+and JSON/TSV exports, and is shown in plain listings.
 
 ## Supported stores
 

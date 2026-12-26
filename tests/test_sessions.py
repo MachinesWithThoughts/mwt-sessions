@@ -349,7 +349,7 @@ class RecordTests(FixtureMixin, unittest.TestCase):
         self.assertTrue(expected <= {(s.tool, s.id) for s in selected})
         self.assertTrue(store.warnings)
         for session in selected:
-            for field in ("id", "title", "directory", "source"):
+            for field in ("id", "title", "directory", "source", "origin"):
                 self.assertIsInstance(getattr(session, field), str)
         self.args.mode = "json"
         out = io.StringIO()
@@ -357,6 +357,100 @@ class RecordTests(FixtureMixin, unittest.TestCase):
             sessions.output(selected, self.args)
         decoded = json.loads(out.getvalue())
         self.assertTrue(expected <= {(row["tool"], row["id"]) for row in decoded})
+
+    def test_origin_detection_uses_explicit_provider_metadata_only(self):
+        for value, expected in (
+            ("cli", "CLI"), ("codex-tui", "CLI"), ("codex_cli_rs", "CLI"),
+            ("vscode", "IDE"), ("claude-vscode", "IDE"), ("cursor", "IDE"),
+            ("desktop", "Desktop"), ("Codex Desktop", "Desktop"), ("app", "Desktop"),
+            ("sdk-py", "SDK"), ("sdk-cli", "SDK"),
+            ("", "Unknown"), (None, "Unknown"), ({"subagent": "x"}, "Unknown"),
+            ("/home/user/vscode-project", "Unknown"), ("mcp-server", "Unknown"),
+            ("codex_app_server", "Unknown"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(sessions.origin_label(value), expected)
+
+        codex = self.roots["codex"]
+        with contextlib.closing(sqlite3.connect(codex / "state_1.sqlite")) as conn, conn:
+            conn.execute("CREATE TABLE threads (id TEXT, cwd TEXT, source TEXT, originator TEXT)")
+            conn.execute("INSERT INTO threads VALUES (?, ?, ?, ?)",
+                         ("codex-db-cli", str(self.work), "cli", "codex-tui"))
+            conn.execute("INSERT INTO threads VALUES (?, ?, ?, ?)",
+                         ("codex-db-ide", str(self.work), "vscode", "codex-tui"))
+            conn.execute("INSERT INTO threads VALUES (?, ?, ?, ?)",
+                         ("codex-db-desktop", str(self.work), "Codex Desktop", None))
+        self.jsonl(codex / "sessions" / "rollout.jsonl", {
+            "type": "session_meta",
+            "payload": {"id": "codex-rollout", "cwd": str(self.work), "originator": "codex_cli_rs"},
+        })
+        claude = self.roots["claude"]
+        self.document(claude / "projects" / "p" / "sessions-index.json", {"entries": [
+            {"sessionId": "claude-cli", "projectPath": str(self.work)},
+        ]})
+        self.jsonl(claude / "projects" / "p" / "claude-cli.jsonl",
+                   {"sessionId": "claude-cli", "cwd": str(self.work), "entrypoint": "cli"})
+        self.jsonl(claude / "projects" / "p" / "claude-ide.jsonl",
+                   {"sessionId": "claude-ide", "cwd": str(self.work), "entrypoint": "claude-vscode"})
+        self.jsonl(claude / "projects" / "p" / "claude-sdk.jsonl",
+                   {"sessionId": "claude-sdk", "cwd": str(self.work), "entrypoint": "sdk-py"})
+        cline = self.roots["cline"] / "data"
+        (cline / "db").mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(cline / "db" / "sessions.db")) as conn, conn:
+            conn.execute("CREATE TABLE sessions (session_id TEXT, cwd TEXT, source TEXT, metadata_json TEXT)")
+            conn.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)",
+                         ("cline-cli", str(self.work), "cli", json.dumps({"title": "Cline CLI"})))
+        opencode = self.roots["opencode"] / "storage" / "session"
+        self.document(opencode / "unknown.json", {"id": "opencode-unknown", "directory": str(self.work),
+                                                  "title": "OpenCode", "time": {"updated": 1000}})
+        self.jsonl(self.roots["omp"] / "sessions" / "bucket" / "unknown.jsonl",
+                   {"type": "session", "id": "omp-unknown", "cwd": str(self.work), "title": "OMP"})
+        self.args.tool = ["codex", "claude", "opencode", "omp", "cline"]
+        store = sessions.collect(self.args)
+        expected = {
+            ("codex", "codex-db-cli"): "CLI",
+            ("codex", "codex-db-ide"): "IDE",
+            ("codex", "codex-db-desktop"): "Desktop",
+            ("codex", "codex-rollout"): "CLI",
+            ("claude", "claude-cli"): "CLI",
+            ("claude", "claude-ide"): "IDE",
+            ("claude", "claude-sdk"): "SDK",
+            ("cline", "cline-cli"): "CLI",
+            ("opencode", "opencode-unknown"): "Unknown",
+            ("omp", "omp-unknown"): "Unknown",
+        }
+        for key, origin in expected.items():
+            with self.subTest(session=key):
+                self.assertEqual(store.sessions[key].origin, origin)
+
+    def test_origin_is_searchable_sortable_and_exported(self):
+        store = sessions.Store()
+        store.add(sessions.Session("codex", "desktop-only", str(self.work), "Desktop work",
+                                   updated=2, origin="Desktop"))
+        store.add(sessions.Session("claude", "cli-only", str(self.work), "CLI work",
+                                   updated=1, origin="CLI"))
+        self.assertEqual([s.id for s in sessions.select(store, self.args, query="desktop")],
+                         ["desktop-only"])
+        self.assertEqual([s.id for s in sessions.select(store, self.args, sort="origin", descending=False)],
+                         ["cli-only", "desktop-only"])
+        self.args.mode = "json"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sessions.output(sessions.select(store, self.args), self.args)
+        self.assertEqual({row["id"]: row["origin"] for row in json.loads(out.getvalue())},
+                         {"desktop-only": "Desktop", "cli-only": "CLI"})
+        self.args.mode = "tsv"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sessions.output(sessions.select(store, self.args), self.args)
+        self.assertEqual(out.getvalue().splitlines()[0].split("\t")[-1], "origin")
+        self.assertTrue(out.getvalue().splitlines()[1].endswith("\tDesktop"))
+        self.args.mode = "list"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sessions.output(sessions.select(store, self.args), self.args)
+        self.assertIn("ORIGIN", out.getvalue())
+        self.assertIn("Desktop", out.getvalue())
 
     def test_repeated_invalid_entries_have_bounded_diagnostics(self):
         healthy = {"sessionId": "healthy", "customTitle": "Keep this session"}
@@ -508,6 +602,28 @@ class CLITests(FixtureMixin, unittest.TestCase):
 
 
 class TUITests(FixtureMixin, unittest.IsolatedAsyncioTestCase):
+    async def test_origin_column_and_details_show_evidence(self):
+        from textual.widgets import DataTable, RichLog
+
+        store = sessions.Store()
+        store.add(sessions.Session("codex", "desk", str(self.work), "Desktop task",
+                                   updated=2, origin="Desktop"))
+        store.add(sessions.Session("claude", "cli", str(self.work), "CLI task",
+                                   updated=1, origin="CLI"))
+        app = sessions.create_tui_app(store, self.args)
+        async with app.run_test(size=(160, 36)) as pilot:
+            table = app.query_one("#sessions", DataTable)
+            origin_column = next(column for column in table.columns.values()
+                                 if column.key.value == "origin")
+            self.assertEqual(str(origin_column.label), "Origin")
+            first_row = [str(cell) for cell in table.get_row_at(0)]
+            self.assertIn("Desktop", first_row)
+            details = "\n".join(line.text for line in app.query_one("#details", RichLog).lines)
+            self.assertIn("Origin: Desktop", details)
+            await pilot.press("down")
+            details = "\n".join(line.text for line in app.query_one("#details", RichLog).lines)
+            self.assertIn("Origin: CLI", details)
+
     async def test_page_and_jump_shortcuts_move_selection_and_details(self):
         from textual.widgets import DataTable, RichLog
 

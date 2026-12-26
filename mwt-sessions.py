@@ -30,8 +30,8 @@ from pathlib import Path
 
 
 TOOLS = ("codex", "claude", "opencode", "omp", "cline")
-VERSION = "v00.00.07"
-BUILD_TIMESTAMP = "2026-12-26T20:05:16Z"
+VERSION = "v00.00.08"
+BUILD_TIMESTAMP = "2026-12-26T20:46:17Z"
 MAX_RECORD_BYTES = 1024 * 1024
 MAX_SCAN_BYTES = 16 * 1024 * 1024
 MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
@@ -68,6 +68,7 @@ class Session:
     archived: bool = False
     subagent: bool = False
     source: str = ""
+    origin: str = "Unknown"
 
 
 def timestamp(value):
@@ -85,6 +86,25 @@ def timestamp(value):
 def clean(value):
     """Keep metadata and terminal control sequences on a single safe line."""
     return " ".join("".join(c if c.isprintable() else " " for c in str("" if value is None else value)).split())
+
+
+def origin_label(value):
+    """Normalize explicit client/entry-point metadata; never infer from paths."""
+    if not isinstance(value, str):
+        return "Unknown"
+    text = clean(value).casefold()
+    if not text or len(text) > 40 or "/" in text or "\\" in text:
+        return "Unknown"
+    tokens = set("".join(c if c.isalnum() else " " for c in text).split())
+    if "sdk" in tokens:
+        return "SDK"
+    if tokens & {"vscode", "cursor", "windsurf", "jetbrains", "intellij", "ide", "extension", "editor"} or "vs code" in text:
+        return "IDE"
+    if tokens & {"desktop", "gui"} or text in {"app", "application", "desktop app"}:
+        return "Desktop"
+    if tokens & {"cli", "tui", "terminal", "shell", "exec"}:
+        return "CLI"
+    return "Unknown"
 
 
 def cline_title(value, limit=0):
@@ -120,7 +140,7 @@ class Store:
     def add(self, session):
         if not isinstance(session.id, str) or not session.id or any(
             not isinstance(getattr(session, field), str) or "\0" in getattr(session, field)
-            for field in ("id", "directory", "title", "source")
+            for field in ("id", "directory", "title", "source", "origin")
         ):
             self.warn(f"Skipped invalid {session.tool} session metadata")
             return
@@ -133,6 +153,8 @@ class Store:
         for field in ("directory", "title", "source"):
             if not getattr(old, field):
                 setattr(old, field, getattr(session, field))
+        if old.origin == "Unknown" and session.origin != "Unknown":
+            old.origin = session.origin
         old.updated = max(old.updated, session.updated)
         old.archived |= session.archived
         old.subagent |= session.subagent
@@ -228,14 +250,17 @@ class Store:
 
     def codex(self, root):
         databases = sorted(root.glob("state_*.sqlite"), key=lambda p: int(p.stem.split("_")[-1]) if p.stem.split("_")[-1].isdigit() else -1, reverse=True)
-        fields = ("id", "cwd", "title", "name", "updated_at", "updated_at_ms", "archived", "source", "rollout_path")
+        fields = ("id", "cwd", "title", "name", "updated_at", "updated_at_ms", "archived", "source", "originator", "rollout_path")
         known_paths = set()
         for db in databases:
             for row in self.rows(db, "threads", ("id", "cwd"), fields):
                 path = row.get("rollout_path") or ""
                 if path:
                     known_paths.add(str(Path(path).resolve()))
-                self.add(Session("codex", row["id"], row.get("cwd") or "", row.get("name") or row.get("title") or "", timestamp(row.get("updated_at_ms") or row.get("updated_at")), bool(row.get("archived")), "subagent" in str(row.get("source", "")).lower(), path or str(db)))
+                origin = origin_label(row.get("source"))
+                if origin == "Unknown":
+                    origin = origin_label(row.get("originator"))
+                self.add(Session("codex", row["id"], row.get("cwd") or "", row.get("name") or row.get("title") or "", timestamp(row.get("updated_at_ms") or row.get("updated_at")), bool(row.get("archived")), "subagent" in str(row.get("source", "")).lower(), path or str(db), origin))
         # The index supplies names for older rollouts without database entries.
         titles = {row.get("id"): row for row in self.objects(root / "session_index.jsonl")}
         for folder, archived in (("sessions", False), ("archived_sessions", True)):
@@ -250,7 +275,10 @@ class Store:
                         continue
                     sid = meta.get("id") or meta.get("session_id") or path.stem
                     index = titles.get(sid, {})
-                    self.add(Session("codex", sid, meta.get("cwd") or "", index.get("thread_name") or meta.get("title") or "", max(timestamp(index.get("updated_at")), path.stat().st_mtime), archived, "subagent" in str(meta.get("source", "")).lower(), str(path)))
+                    origin = origin_label(meta.get("source"))
+                    if origin == "Unknown":
+                        origin = origin_label(meta.get("originator"))
+                    self.add(Session("codex", sid, meta.get("cwd") or "", index.get("thread_name") or meta.get("title") or "", max(timestamp(index.get("updated_at")), path.stat().st_mtime), archived, "subagent" in str(meta.get("source", "")).lower(), str(path), origin))
                     break
         for sid, row in titles.items():
             if sid:
@@ -265,18 +293,20 @@ class Store:
                 session = history.setdefault(sid, Session("claude", sid, source=str(root / "history.jsonl")))
                 session.directory = row.get("project") or session.directory
                 session.updated = max(session.updated, timestamp(row.get("timestamp")))
+                if session.origin == "Unknown":
+                    session.origin = origin_label(row.get("entrypoint"))
         projects = root / "projects"
         for path in projects.glob("*/sessions-index.json"):
             doc = self.document(path)
             for row in doc.get("entries", []):
                 if not isinstance(row, dict) or not row.get("sessionId"):
                     continue
-                self.add(Session("claude", row["sessionId"], row.get("projectPath") or doc.get("originalPath") or "", row.get("customTitle") or row.get("summary") or "", timestamp(row.get("modified") or row.get("created")), False, bool(row.get("isSidechain")), row.get("fullPath") or str(path)))
+                self.add(Session("claude", row["sessionId"], row.get("projectPath") or doc.get("originalPath") or "", row.get("customTitle") or row.get("summary") or "", timestamp(row.get("modified") or row.get("created")), False, bool(row.get("isSidechain")), row.get("fullPath") or str(path), origin_label(row.get("entrypoint"))))
         for path in projects.rglob("*.jsonl"):
             # Only transcripts, including nested subagents; tool result files are ignored.
             if path.parent.parent != projects and path.parent.name != "subagents":
                 continue
-            sid, directory, title = path.stem, "", ""
+            sid, directory, title, origin = path.stem, "", "", "Unknown"
             subagent = path.parent.name == "subagents"
             for row in self.objects(path, 256):
                 # Subagents share their parent's sessionId but have distinct file IDs.
@@ -284,12 +314,14 @@ class Store:
                     sid = row.get("sessionId") or sid
                 directory = directory or row.get("cwd") or ""
                 title = row.get("customTitle") or row.get("summary") or title
+                if origin == "Unknown":
+                    origin = origin_label(row.get("entrypoint"))
                 subagent |= bool(row.get("isSidechain"))
             custom = path.parent / path.stem / "custom-title.json"
             if custom.exists():
                 title = self.document(custom).get("customTitle") or title
             fallback = history.get(sid)
-            self.add(Session("claude", sid, directory or (fallback.directory if fallback else ""), title, path.stat().st_mtime, False, subagent, str(path)))
+            self.add(Session("claude", sid, directory or (fallback.directory if fallback else ""), title, path.stat().st_mtime, False, subagent, str(path), origin))
             if title:
                 self.sessions[("claude", sid)].title = title
         for session in history.values():
@@ -360,7 +392,7 @@ class Store:
         db = database_root / "sessions.db"
         prompts = {}
         fields = (
-            "session_id", "cwd", "workspace_root", "started_at", "updated_at",
+            "session_id", "source", "cwd", "workspace_root", "started_at", "updated_at",
             "metadata_json", "prompt", "messages_path", "is_subagent", "parent_session_id",
         )
         for row in (self.rows(db, "sessions", ("session_id",), fields) if db.is_file() else ()):
@@ -378,13 +410,16 @@ class Store:
                 continue
             sid = row["session_id"]
             prompts[sid] = row.get("prompt")
+            origin = origin_label(row.get("source"))
+            if origin == "Unknown":
+                origin = origin_label(metadata.get("source") or metadata.get("origin"))
             self.add(Session(
                 "cline", sid,
                 row.get("cwd") or row.get("workspace_root") or "",
                 cline_title(metadata.get("title")),
                 timestamp(row.get("updated_at") or row.get("started_at")),
                 False, bool(row.get("is_subagent")) or bool(row.get("parent_session_id")),
-                str(row.get("messages_path") or db),
+                str(row.get("messages_path") or db), origin,
             ))
         # Session files also survive imports and restores without database rows.
         for path in sessions_root.glob("*/*.json"):
@@ -402,13 +437,14 @@ class Store:
                 updated = path.stat().st_mtime
             if not prompts.get(sid):
                 prompts[sid] = row.get("prompt")
+            origin = origin_label(row.get("source") or metadata.get("source") or row.get("origin"))
             self.add(Session(
                 "cline", sid,
                 row.get("cwd") or row.get("workspace_root") or "",
                 cline_title(metadata.get("title")),
                 updated,
                 False, bool(row.get("is_subagent")) or bool(row.get("parent_session_id")),
-                str(path),
+                str(path), origin,
             ))
         # The full-text index holds a derived title for older store layouts.
         index = database_root / "session-search.db"
@@ -450,7 +486,7 @@ def select(store, args, query="", tool="all", sort="updated", descending=None, s
             continue
         if args.directory and args.directory.casefold() not in session.directory.casefold():
             continue
-        haystack = " ".join((session.tool, session.id, session.directory, session.title)).casefold()
+        haystack = " ".join((session.tool, session.id, session.directory, session.title, session.origin)).casefold()
         if all(term in haystack for term in terms):
             sessions.append(session)
     # Stable secondary order; sort numbers and booleans by their raw values.
@@ -467,17 +503,17 @@ def output(sessions, args):
         print(json.dumps([asdict(s) for s in sessions], ensure_ascii=False, indent=2))
     elif args.mode == "tsv":
         writer = csv.writer(sys.stdout, delimiter="\t")
-        writer.writerow(("tool", "id", "directory", "title", "updated", "archived", "subagent", "source"))
+        writer.writerow(("tool", "id", "directory", "title", "updated", "archived", "subagent", "source", "origin"))
         for s in sessions:
-            writer.writerow((s.tool, s.id, s.directory, s.title, s.updated, s.archived, s.subagent, s.source))
+            writer.writerow((s.tool, s.id, s.directory, s.title, s.updated, s.archived, s.subagent, s.source, s.origin))
     else:
         # Full IDs and directory paths are retained even when stdout is redirected.
-        print(f'{"TOOL":8} {"UPDATED":16} {"FLAGS":5} {"SESSION ID":36} DIRECTORY / TITLE')
+        print(f'{"TOOL":8} {"ORIGIN":8} {"UPDATED":16} {"FLAGS":5} {"SESSION ID":36} DIRECTORY / TITLE')
         for s in sessions:
             flags = ("A" if s.archived else "-") + ("S" if s.subagent else "-")
-            print(f"{s.tool:8} {date(s.updated):16} {flags:5} {clean(s.id):36} {clean(s.directory) or '(unknown)'}")
+            print(f"{s.tool:8} {s.origin:8} {date(s.updated):16} {flags:5} {clean(s.id):36} {clean(s.directory) or '(unknown)'}")
             if s.title:
-                print(f"{'':70} {clean(s.title)[:180]}")
+                print(f"{'':79} {clean(s.title)[:180]}")
         print(f"\n{len(sessions)} sessions. Flags: A=archived, S=subagent.")
 
 
@@ -661,6 +697,7 @@ def create_tui_app(store, args):
 
     columns = (
         ("tool", "Tool", 9),
+        ("origin", "Origin", 10),
         ("updated", "Updated", 18),
         ("directory", "Directory", 48),
         ("title", "Title", 48),
@@ -799,7 +836,7 @@ def create_tui_app(store, args):
 
         def compose(self) -> ComposeResult:
             with Horizontal(id="controls"):
-                yield Input(value=args.search, placeholder="Search tool, directory, title or ID…", id="search")
+                yield Input(value=args.search, placeholder="Search tool, origin, directory, title or ID…", id="search")
                 yield Select([("All tools", "all"), *((Text(t.title(), style=f"bold {palette[t][0]}"), t) for t in dict.fromkeys(args.tool or TOOLS))], value="all", allow_blank=False, id="tool")
                 yield Select([("Active", "active"), ("Archived", "archived"), ("All sessions", "all")], value=args.status, allow_blank=False, id="session-status")
                 yield Button("Clear", id="clear")
@@ -983,8 +1020,8 @@ def parser():
     p.set_defaults(mode="tui")
     p.add_argument("--tool", choices=TOOLS, action="append", help="include only this tool (repeatable)")
     p.add_argument("--directory", default="", help="case-insensitive directory substring")
-    p.add_argument("--search", default="", help="match all words against tool, ID, directory and title")
-    p.add_argument("--sort", choices=("updated", "directory", "tool", "title", "id", "archived", "subagent", "source"), default="updated")
+    p.add_argument("--search", default="", help="match all words against tool, ID, directory, title and origin")
+    p.add_argument("--sort", choices=("updated", "directory", "tool", "title", "id", "archived", "subagent", "source", "origin"), default="updated")
     p.add_argument("--limit", type=int, default=0, help="maximum displayed sessions; 0 means all")
     statuses = p.add_mutually_exclusive_group()
     statuses.add_argument("--status", choices=("active", "archived", "all"), help="session archive filter (default: active)")
