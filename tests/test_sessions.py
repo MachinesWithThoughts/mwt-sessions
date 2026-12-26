@@ -102,6 +102,28 @@ class LaunchTests(FixtureMixin, unittest.TestCase):
         self.assertFalse(malicious_marker.exists())
         self.assertEqual(self.read_marker(trusted_marker)["argv"], ["--resume", "safe-session"])
 
+    def test_claude_desktop_origin_uses_desktop_resume_flag(self):
+        marker = self.root / "claude-desktop.json"
+        launcher = self.recorder(self.root / "bin" / "claude", marker)
+        for origin, expected in (("Desktop", ["--desktop", "--resume", "chosen"]),
+                                 ("CLI", ["--resume", "chosen"]),
+                                 ("Unknown", ["--resume", "chosen"])):
+            with self.subTest(origin=origin), mock.patch.object(
+                sessions.shutil, "which", return_value=str(launcher)
+            ):
+                session = sessions.Session("claude", "chosen", str(self.work), origin=origin)
+                command, directory, environment = sessions.prepare_launch(session, self.args)
+                self.assertEqual(command, [str(launcher), *expected])
+                expression, script = sessions.launch_context(command, directory, environment)
+                if origin == "Desktop":
+                    self.assertIn("--desktop --resume chosen", expression)
+                    self.assertIn("--desktop --resume chosen", script)
+                else:
+                    self.assertNotIn("--desktop", expression)
+                marker.unlink(missing_ok=True)
+                self.assertEqual(sessions.run_resume(command, directory, environment).returncode, 0)
+                self.assertEqual(self.read_marker(marker)["argv"], expected)
+
     def test_copy_and_save_do_not_lookup_helpers_in_project(self):
         origin = self.root / "origin"
         origin.mkdir()

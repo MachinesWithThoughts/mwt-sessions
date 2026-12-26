@@ -4,7 +4,7 @@ A local terminal browser for saved Codex, Claude Code, OpenCode, OMP, and Cline
 sessions. Search and sort metadata, inspect recorded working directories, export
 lists, or resume a selected session with its installed CLI.
 
-Current version: `v00.00.08`.
+Current version: `v00.00.09`.
 
 ## Homebrew installation
 
@@ -13,8 +13,9 @@ Install from the Machines With Thoughts tap:
 ```sh
 brew tap MachinesWithThoughts/tap
 brew install machineswiththoughts/tap/mwt-sessions
-mwt-sessions --version
-sessions --list
+sessions                  # interactive TUI browser
+sessions --list           # CLI plain-text listing
+sessions --version
 ```
 
 `mwt-sessions` is the primary command; `sessions` is a symlink to it. Homebrew
@@ -36,13 +37,17 @@ subsequent launches reuse its cache. Normal uv configuration applies. For an
 optional offline launch after setup, use `UV_OFFLINE=1 ./run.sh`.
 
 The application reads session metadata locally. A resumed agent can use the
-network and modify files under its normal settings.
+network and modify files under its normal settings. The examples below use
+`sessions`, the Homebrew-installed command; from a source checkout use
+`./run.sh` (or `uv run --script mwt-sessions.py`) in its place.
+
+Source-checkout command equivalents:
 
 ```sh
 ./build.sh                   # compile-check the Python source without executing it
 ./run.sh --version          # version, build timestamp, and relative age
-./run.sh                    # interactive browser; requires a terminal
-./run.sh --list             # plain text
+./run.sh                    # interactive TUI browser; requires a terminal
+./run.sh --list             # CLI plain-text listing
 ./run.sh --json             # full metadata; sensitive, not anonymized
 ./run.sh --tsv              # full metadata; sensitive, not spreadsheet-sanitized
 ```
@@ -67,18 +72,21 @@ The tests use temporary fixture stores, not real session stores or network acces
 
 ![Session browser showing Codex, Claude Code, OpenCode, OMP, and Cline sessions with provider colors, origin labels, and emoji task titles](docs/screenshots/sessions.png)
 
-Browse by tool, project, or task:
+Launch the TUI with `sessions`; browse by tool, project, or task with
+`sessions --list`:
 
 ```sh
-./run.sh --tool codex --list
-./run.sh --tool claude --list
-./run.sh --tool opencode --list
-./run.sh --tool omp --list
-./run.sh --tool cline --list
-./run.sh --tool codex --tool claude --list
-./run.sh --directory inventory-api --list
-./run.sh --search 'health-check rollout' --sort directory --list
-./run.sh --all --include-subagents --limit 20 --list
+sessions
+sessions --list
+sessions --tool codex --list
+sessions --tool claude --list
+sessions --tool opencode --list
+sessions --tool omp --list
+sessions --tool cline --list
+sessions --tool codex --tool claude --list
+sessions --directory inventory-api --list
+sessions --search 'health-check rollout' --sort directory --list
+sessions --all --include-subagents --limit 20 --list
 ```
 
 Missing stores are normal and produce no sessions. By default, the app shows
@@ -93,7 +101,9 @@ explicit provider metadata: Codex `source`/`originator`, Claude Code `entrypoint
 and Cline `source` when recorded. OpenCode, OMP, and older records without an
 explicit field show `Unknown`; the app never guesses from titles, directories, or
 installed applications. Origin is included in the details pane, search, sorting,
-and JSON/TSV exports, and is shown in plain listings.
+and JSON/TSV exports, and is shown in plain listings. Resuming a Claude session
+with `Desktop` origin uses `claude --desktop --resume <id>` to open it in Claude
+Desktop; CLI and unknown-origin sessions keep the terminal resume command.
 
 ## Supported stores
 
@@ -130,8 +140,8 @@ confirmation; Run hands the terminal to the selected agent.
 These commands **immediately launch an agent without the confirmation dialog**:
 
 ```sh
-./run.sh --tool codex --run 'Fix duplicate items in paginated responses'
-./run.sh --last             # newest matching session in the current directory
+sessions --tool codex --run 'Fix duplicate items in paginated responses'
+sessions --last             # newest matching session in the current directory
 ```
 
 A title as the first argument also implies `--run`; use explicit listing flags

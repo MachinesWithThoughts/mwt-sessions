@@ -30,8 +30,8 @@ from pathlib import Path
 
 
 TOOLS = ("codex", "claude", "opencode", "omp", "cline")
-VERSION = "v00.00.08"
-BUILD_TIMESTAMP = "2026-12-26T20:46:17Z"
+VERSION = "v00.00.09"
+BUILD_TIMESTAMP = "2026-12-26T20:54:19Z"
 MAX_RECORD_BYTES = 1024 * 1024
 MAX_SCAN_BYTES = 16 * 1024 * 1024
 MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
@@ -562,7 +562,10 @@ def prepare_launch(session, args):
     elif session.tool == "claude":
         # Nested agent transcripts have file IDs rather than resumable session UUIDs.
         target = str(Path(session.source).resolve()) if session.subagent and Path(session.source).is_file() else session.id
-        command = [executable, "--resume", target]
+        command = [executable]
+        if session.origin == "Desktop":
+            command.append("--desktop")
+        command.extend(("--resume", target))
         environment["CLAUDE_CONFIG_DIR"] = str(args.claude_home.expanduser().resolve())
     elif session.tool == "opencode":
         command = [executable, "--session", session.id]
