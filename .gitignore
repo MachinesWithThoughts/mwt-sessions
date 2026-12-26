@@ -1,0 +1,41 @@
+# Local provenance must never enter a release.
+REFERENCES.md
+
+# Credentials, local environments, and Python artifacts.
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+
+# Session stores, exports, logs, and saved launchers.
+.codex/
+.claude/
+.cline/
+.omp/
+opencode/
+sessions/
+archive/
+artifacts/
+exports/
+logs/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.jsonl
+*.jsonl.gz
+*.ndjson
+*.tsv
+*.log
+launch-*.sh
+
+# Build output.
+build/
+dist/

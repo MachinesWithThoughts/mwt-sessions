@@ -1,0 +1,173 @@
+# mwt-sessions
+
+A local terminal browser for saved Codex, Claude Code, OpenCode, OMP, and Cline
+sessions. Search and sort metadata, inspect recorded working directories, export
+lists, or resume a selected session with its installed CLI.
+
+Current version: `v00.00.06`.
+
+## Homebrew installation
+
+Install from the Machines With Thoughts tap:
+
+```sh
+brew tap MachinesWithThoughts/tap
+brew install machineswiththoughts/tap/mwt-sessions
+mwt-sessions --version
+sessions --list
+```
+
+`mwt-sessions` is the primary command; `sessions` is a symlink to it. Homebrew
+installs Python and the pinned Textual dependencies in a private environment;
+normal launches do not need uv or download dependencies. The relevant agent CLI
+is still required on `PATH` to resume a session. If another package already owns
+`sessions`, resolve that conflict deliberately rather than using force-overwrite.
+
+Source-checkout usage is documented below.
+
+## Requirements and running from source
+
+- `uv`, which manages Python and dependencies automatically.
+- The relevant agent CLI on `PATH` only when resuming sessions.
+
+The script declares Python 3.11+ and Textual (`>=6,<9`) in its inline metadata.
+On first launch, uv downloads Python if needed and installs the dependencies;
+subsequent launches reuse its cache. Normal uv configuration applies. For an
+optional offline launch after setup, use `UV_OFFLINE=1 ./run.sh`.
+
+The application reads session metadata locally. A resumed agent can use the
+network and modify files under its normal settings.
+
+```sh
+./build.sh                   # compile-check the Python source without executing it
+./run.sh --version          # version, build timestamp, and relative age
+./run.sh                    # interactive browser; requires a terminal
+./run.sh --list             # plain text
+./run.sh --json             # full metadata; sensitive, not anonymized
+./run.sh --tsv              # full metadata; sensitive, not spreadsheet-sanitized
+```
+
+The equivalent direct invocation is:
+
+```sh
+uv run --script mwt-sessions.py --list
+```
+
+## Regression checks
+
+After the dependencies are cached, run the regression tests offline:
+
+```sh
+UV_OFFLINE=1 uv run --with 'textual>=6,<9' --no-project python -m unittest discover -s tests -v
+```
+
+The tests use temporary fixture stores, not real session stores or network access.
+
+## Example sessions
+
+![Session browser showing Codex, Claude Code, OpenCode, OMP, and Cline sessions with provider colors and emoji task titles](docs/screenshots/sessions.png)
+
+Browse by tool, project, or task:
+
+```sh
+./run.sh --tool codex --list
+./run.sh --tool claude --list
+./run.sh --tool opencode --list
+./run.sh --tool omp --list
+./run.sh --tool cline --list
+./run.sh --tool codex --tool claude --list
+./run.sh --directory inventory-api --list
+./run.sh --search 'health-check rollout' --sort directory --list
+./run.sh --all --include-subagents --limit 20 --list
+```
+
+Missing stores are normal and produce no sessions. By default, the app shows
+active, non-subagent sessions, newest first. `--all` includes archived sessions;
+`--include-subagents` includes subagents. These are saved sessions, not a list of
+currently running processes.
+
+## Supported stores
+
+| Tool | Default root | Sources | Resume executable |
+| --- | --- | --- | --- |
+| Codex | `~/.codex` | SQLite thread metadata, JSONL index and rollouts | `codex` |
+| Claude Code | `~/.claude` | History, project indexes, transcripts and custom titles | `claude` |
+| OpenCode | `~/.local/share/opencode` | SQLite `session` / `session_v2` and legacy JSON | `opencode` |
+| OMP | `~/.omp/agent` | JSONL sessions, nested subagents and gzip archives | `omp2` |
+| Cline | `~/.cline/data` | SQLite sessions, mirrored JSON and search-index titles | `cline` |
+
+Override roots with `--codex-home`, `--claude-home`, `--opencode-home`,
+`--omp-home`, `--cline-home`, or `--cline-data-dir`. Environment defaults include
+`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_DATA_HOME`, `PI_CODING_AGENT_DIR`,
+`CLINE_DIR`, and `CLINE_DATA_DIR`. Named OMP profiles use `OMP_PROFILE` or
+`PI_PROFILE` and can select a different default agent directory.
+
+An explicit `--cline-data-dir` takes precedence over inherited
+`CLINE_SESSION_DATA_DIR` and `CLINE_DB_DATA_DIR` for discovery, resume, COPY, and
+SAVE. It selects the chosen data directory's `sessions` and `db` subdirectories.
+Without that explicit option, the component environment overrides remain
+supported. Do not run fixture checks against your real home directory.
+
+## Interactive controls and resuming
+
+Click table headers to sort; use the search box or `/` to filter. Arrow keys,
+PageUp/PageDown, and `h`/`j`/`k`/`l` navigate the table. `s` cycles sort columns,
+`r` refreshes, and `q` or Ctrl+Q quits. Enter or double-click opens a resume
+confirmation; Run hands the terminal to the selected agent.
+
+These commands **immediately launch an agent without the confirmation dialog**:
+
+```sh
+./run.sh --tool codex --run 'Fix duplicate items in paginated responses'
+./run.sh --last             # newest matching session in the current directory
+```
+
+A title as the first argument also implies `--run`; use explicit listing flags
+when browsing. The selected tool runs with your normal credentials and project
+configuration and may read/write files or contact external services. Codex resume
+uses the current configured model/provider rather than necessarily retaining the
+saved session's settings.
+
+COPY produces a fully shell-quoted launch expression that changes to the recorded
+working directory and executes the selected CLI with the relevant environment
+overrides and removals. SAVE uses the same launch context in a unique executable
+shell script (`mwt-sessions-*.sh`) in the standard temporary directory, with private
+`0700` permissions. Both preserve tool-specific settings, including removal of
+inherited OMP profile variables when required; neither dumps your environment or
+copies unrelated secrets. Cline component overrides that were absent when the
+command was prepared are explicitly unset, so a later shell cannot silently
+select a different store. Environment setup uses shell built-ins, not an `env`
+executable looked up inside the project. Other environment settings are inherited
+when the command or script is run. Delete saved launchers when no longer needed.
+
+Executable lookup is anchored to an absolute path before changing directories,
+including when `PATH` contains relative entries; the selected symlink pathname is
+preserved. Keep your `PATH` and installed agent executables trusted.
+
+## Input limits and warnings
+
+JSONL readers limit each record to 1 MiB and each file's decompressed scan to
+16 MiB, including gzip archives. They stop with a warning when a byte limit is
+reached, so sessions beyond that point may not appear. JSON documents larger than
+16 MiB are skipped with a warning. Records with invalid known metadata field or
+container types are skipped with warnings while healthy records continue to be
+collected. Validated metadata is limited to 32 levels of nesting. Duplicate
+warnings are collapsed as they occur, and each collection retains at most 256
+warnings, including a suppression notice if that limit is reached. CLI warnings
+are sanitized for terminal display. These limits do not make untrusted session
+stores safe.
+
+## Privacy and exports
+
+- Session titles and paths are private metadata. Cline can derive a title from the
+  first 200 characters of a prompt. The app does not redact secrets in output.
+- Full metadata exports remain sensitive, not anonymized. JSON, TSV, screenshots,
+  clipboard contents, and saved launch scripts can disclose titles, session IDs,
+  local paths, and store locations. Never publish real output.
+- TSV output remains raw and lossless: values are not terminal- or
+  spreadsheet-sanitized. Treat exported text as untrusted, including spreadsheet
+  formulas, and do not open it as an executable document.
+- Keep session stores, databases, transcripts, real exports, launchers, credentials,
+  personal configuration, logs, and caches out of published files. Use synthetic
+  sessions for shared screenshots. `.gitignore` is not a security audit; inspect
+  files before distributing them.
