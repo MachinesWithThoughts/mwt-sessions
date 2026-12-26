@@ -4,7 +4,7 @@ A local terminal browser for saved Codex, Claude Code, OpenCode, OMP, and Cline
 sessions. Search and sort metadata, inspect recorded working directories, export
 lists, or resume a selected session with its installed CLI.
 
-Current version: `v00.00.06`.
+Current version: `v00.00.07`.
 
 ## Homebrew installation
 
@@ -110,9 +110,12 @@ supported. Do not run fixture checks against your real home directory.
 
 ## Interactive controls and resuming
 
-Click table headers to sort; use the search box or `/` to filter. Arrow keys,
-PageUp/PageDown, and `h`/`j`/`k`/`l` navigate the table. `s` cycles sort columns,
-`r` refreshes, and `q` or Ctrl+Q quits. Enter or double-click opens a resume
+Click table headers to sort; use the search box or `/` to filter. Arrow keys and
+`h`/`j`/`k`/`l` navigate the table. Ctrl+F or PageDown moves down one page; Ctrl+B
+or PageUp moves up one page. `<` selects the first row and `>` selects the last
+row. These navigation shortcuts apply while the table has focus; `<` and `>`
+remain normal characters in the search box. `s` cycles sort columns, `r`
+refreshes, and `q` or Ctrl+Q quits. Enter or double-click opens a resume
 confirmation; Run hands the terminal to the selected agent.
 
 These commands **immediately launch an agent without the confirmation dialog**:

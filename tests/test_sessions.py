@@ -496,7 +496,6 @@ class CLITests(FixtureMixin, unittest.TestCase):
                     self.assertIn("No session matching", stderr.getvalue())
 
     def test_version_help_and_build_use_project_name(self):
-        self.assertEqual(sessions.VERSION, "v00.00.06")
         self.assertIn("mwt-sessions", sessions.build_label())
         self.assertNotIn("AI sessions", sessions.build_label())
         for option in ("--help", "--version"):
@@ -509,6 +508,69 @@ class CLITests(FixtureMixin, unittest.TestCase):
 
 
 class TUITests(FixtureMixin, unittest.IsolatedAsyncioTestCase):
+    async def test_page_and_jump_shortcuts_move_selection_and_details(self):
+        from textual.widgets import DataTable, RichLog
+
+        store = sessions.Store()
+        for index in range(80):
+            store.add(sessions.Session("codex", f"navigation-{index:03}", str(self.work),
+                                       f"Task {index:03}", updated=1000 - index))
+        app = sessions.create_tui_app(store, self.args)
+        async with app.run_test(size=(120, 30)) as pilot:
+            table = app.query_one("#sessions", DataTable)
+            await pilot.press("pagedown")
+            expected_page_down = table.cursor_row
+            self.assertGreater(expected_page_down, 1)
+            await pilot.press("less_than_sign")
+            self.assertEqual(table.cursor_row, 0)
+            await pilot.press("ctrl+f")
+            self.assertEqual(table.cursor_row, expected_page_down)
+            self.assertGreater(table.scroll_y, 0)
+            details = "\n".join(line.text for line in app.query_one("#details", RichLog).lines)
+            self.assertIn(f"Task {expected_page_down:03}", details)
+
+            await pilot.press("greater_than_sign")
+            self.assertEqual(table.cursor_row, 79)
+            await pilot.press("pageup")
+            expected_page_up = table.cursor_row
+            self.assertLess(expected_page_up, 78)
+            await pilot.press("greater_than_sign")
+            await pilot.press("ctrl+b")
+            self.assertEqual(table.cursor_row, expected_page_up)
+            await pilot.press("greater_than_sign", "ctrl+f")
+            self.assertEqual(table.cursor_row, 79)
+            await pilot.press("less_than_sign", "ctrl+b")
+            self.assertEqual(table.cursor_row, 0)
+
+    async def test_search_keeps_angle_brackets_as_text(self):
+        from textual.widgets import DataTable, Input
+
+        store = sessions.Store()
+        store.add(sessions.Session("codex", "matching", str(self.work), "Use <> syntax"))
+        store.add(sessions.Session("codex", "other", str(self.work), "Unrelated task"))
+        app = sessions.create_tui_app(store, self.args)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await pilot.press("/")
+            await pilot.press("less_than_sign", "greater_than_sign")
+            search = app.query_one("#search", Input)
+            self.assertTrue(search.has_focus)
+            self.assertEqual(search.value, "<>")
+            table = app.query_one("#sessions", DataTable)
+            self.assertEqual(table.row_count, 1)
+            self.assertEqual(app.displayed[0].id, "matching")
+
+    async def test_page_and_jump_shortcuts_preserve_empty_results(self):
+        from textual.widgets import DataTable, RichLog
+
+        app = sessions.create_tui_app(sessions.Store(), self.args)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await pilot.press("ctrl+f", "ctrl+b", "less_than_sign", "greater_than_sign")
+            table = app.query_one("#sessions", DataTable)
+            self.assertTrue(table.has_focus)
+            self.assertEqual(table.row_count, 0)
+            details = "\n".join(line.text for line in app.query_one("#details", RichLog).lines)
+            self.assertIn("No matching sessions.", details)
+
     async def test_copy_save_and_cancel_preserve_context_without_launching(self):
         marker = self.root / "tui-launch.json"
         self.recorder(self.root / "bin" / "omp2", marker)

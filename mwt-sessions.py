@@ -30,8 +30,8 @@ from pathlib import Path
 
 
 TOOLS = ("codex", "claude", "opencode", "omp", "cline")
-VERSION = "v00.00.06"
-BUILD_TIMESTAMP = "2026-12-26T19:00:33Z"
+VERSION = "v00.00.07"
+BUILD_TIMESTAMP = "2026-12-26T20:05:16Z"
 MAX_RECORD_BYTES = 1024 * 1024
 MAX_SCAN_BYTES = 16 * 1024 * 1024
 MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
@@ -736,6 +736,10 @@ def create_tui_app(store, args):
             Binding("j", "cursor_down", show=False),
             Binding("k", "cursor_up", show=False),
             Binding("l", "cursor_right", show=False),
+            Binding("ctrl+f", "page_down", show=False),
+            Binding("ctrl+b", "page_up", show=False),
+            Binding("less_than_sign", "scroll_top", show=False),
+            Binding("greater_than_sign", "scroll_bottom", show=False),
         ]
 
         class Launch(Message):
