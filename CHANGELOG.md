@@ -1,0 +1,44 @@
+# Changelog
+
+Notable changes in each version, newest first.
+
+## v00.00.10 - 2026-12-26
+
+- Choose **Desktop** (`d`) or **CLI** (`c`) in the resume dialog when a session can
+  open in both. `--launch desktop` and `--launch cli` do the same for `--run` and
+  `--last`, and set the first choice in the TUI.
+- Open Codex and OpenCode sessions in their macOS apps.
+- Open the Cline app for Cline sessions that started there. Cline cannot open a
+  chosen session, so the dialog names the one to select. COPY and SAVE keep the
+  terminal command.
+- Offer Claude Desktop for all Claude Code sessions on macOS, except subagents.
+- Fix Claude Desktop resumes that failed with "--desktop requires signing in".
+- Fix Claude Code titles that were missing or out of date after a rename.
+- Show forked Claude Code sessions that were hidden behind their parent.
+- Show `CLI` as the origin of OMP sessions, and `Desktop` for Codex Desktop sessions.
+- Run the regression tests on macOS without touching the clipboard.
+- Add the MIT license.
+
+## v00.00.09 - 2026-12-26
+
+- Resume Claude Code sessions that started in Claude Desktop with
+  `claude --desktop --resume`.
+
+## v00.00.08 - 2026-12-26
+
+- Add the `Origin` column: `CLI`, `Desktop`, `IDE`, `SDK`, or `Unknown`.
+
+## v00.00.07 - 2026-12-26
+
+- Page with Ctrl+F and Ctrl+B, and jump to the first or last row with `<` and `>`.
+
+## v00.00.06 - 2026-12-26
+
+- First public release, with a Homebrew formula and the `sessions` command.
+- Limit how much is read from each session file, and skip malformed records with a
+  warning.
+- Make an explicit `--cline-data-dir` override inherited Cline settings.
+- Find agent executables before changing directory.
+- Clear inherited OMP profile settings in saved launch scripts.
+- Remove terminal control characters from warnings.
+- Add regression tests.

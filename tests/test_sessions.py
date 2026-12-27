@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -27,7 +28,8 @@ class FixtureMixin:
         super().setUp()
         self.temporary = tempfile.TemporaryDirectory(prefix="mwt-sessions-test-")
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        # macOS temporary paths contain a symlink; launched programs report the real path.
+        self.root = Path(self.temporary.name).resolve()
         # Clear provider/profile overrides without changing HOME or consulting real stores.
         self.env = mock.patch.dict(os.environ, {
             "CLINE_SESSION_DATA_DIR": "", "CLINE_DB_DATA_DIR": "",
@@ -123,6 +125,197 @@ class LaunchTests(FixtureMixin, unittest.TestCase):
                 marker.unlink(missing_ok=True)
                 self.assertEqual(sessions.run_resume(command, directory, environment).returncode, 0)
                 self.assertEqual(self.read_marker(marker)["argv"], expected)
+
+    def test_claude_desktop_subagent_resumes_transcript_in_terminal(self):
+        launcher = self.recorder(self.root / "bin" / "claude", self.root / "unused.json")
+        transcript = self.jsonl(self.roots["claude"] / "projects/p/s/subagents/agent-a.jsonl", {})
+        session = sessions.Session("claude", "agent-a", str(self.work), subagent=True,
+                                   source=str(transcript), origin="Desktop")
+        with mock.patch.object(sessions.shutil, "which", return_value=str(launcher)):
+            command, _, _ = sessions.prepare_launch(session, self.args)
+        self.assertEqual(command, [str(launcher), "--resume", str(transcript.resolve())])
+
+    def test_codex_desktop_opens_app_only_when_it_can(self):
+        launcher = self.recorder(self.root / "bin" / "codex", self.root / "unused.json")
+        thread = "019ab6e2-0000-7c90-ae35-2f84d1b96370"
+        home = self.root / "home"
+        default = home / ".codex"
+        default.mkdir(parents=True)
+        for label, changes, platform, store, opens in (
+            ("desktop", {}, "darwin", default, True),
+            ("cli", {"origin": "CLI"}, "darwin", default, False),
+            ("ide", {"origin": "IDE"}, "darwin", default, False),
+            ("subagent", {"subagent": True}, "darwin", default, False),
+            ("invalid thread", {"id": "new?prompt=x"}, "darwin", default, False),
+            ("other platform", {}, "linux", default, False),
+            ("other store", {}, "darwin", self.roots["codex"], False),
+        ):
+            session = sessions.Session(**{"tool": "codex", "id": thread, "directory": str(self.work),
+                                          "origin": "Desktop", **changes})
+            args = sessions.parser().parse_args(["--codex-home", str(store)])
+            with self.subTest(label), mock.patch.object(sessions.Path, "home", return_value=home), \
+                    mock.patch.object(sessions, "sys", types.SimpleNamespace(platform=platform)), \
+                    mock.patch.object(sessions.shutil, "which", return_value=str(launcher)):
+                command, directory, environment = sessions.prepare_launch(session, args)
+                if opens:
+                    self.assertEqual(command, ["/usr/bin/open", f"codex://threads/{thread}"])
+                    expression, _ = sessions.launch_context(command, directory, environment)
+                    self.assertTrue(expression.endswith(f"&& exec /usr/bin/open codex://threads/{thread})"))
+                else:
+                    self.assertEqual(command[:3], [str(launcher), "resume", session.id])
+
+    def test_cline_desktop_opens_app_only_when_it_can(self):
+        home = self.root / "home"
+        data = home / ".cline" / "data"
+        app = home / "Applications" / "Cline.app"
+        data.mkdir(parents=True)
+        app.mkdir(parents=True)
+        launcher = self.recorder(self.root / "bin" / "cline", self.root / "unused.json")
+        real_is_dir = Path.is_dir
+        for label, changes, platform, store, environment, installed, opens in (
+            ("desktop", {}, "darwin", data, {}, True, True),
+            ("cli", {"origin": "CLI"}, "darwin", data, {}, True, False),
+            ("subagent", {"subagent": True}, "darwin", data, {}, True, False),
+            ("other tool", {"tool": "omp"}, "darwin", data, {}, True, False),
+            ("other platform", {}, "linux", data, {}, True, False),
+            ("other store", {}, "darwin", self.roots["cline"] / "data", {}, True, False),
+            ("other component", {}, "darwin", data, {"CLINE_DB_DATA_DIR": "/elsewhere"}, True, False),
+            ("not installed", {}, "darwin", data, {}, False, False),
+        ):
+            session = sessions.Session(**{"tool": "cline", "id": "chosen", "directory": str(self.work),
+                                          "title": "Find me", "origin": "Desktop", **changes})
+            args = sessions.parser().parse_args(["--cline-data-dir", str(store)])
+
+            def is_dir(path):
+                if path.name == "Cline.app":
+                    return installed and path == app
+                return real_is_dir(path)
+
+            with self.subTest(label), mock.patch.object(sessions.Path, "home", return_value=home), \
+                    mock.patch.object(sessions.Path, "is_dir", is_dir), \
+                    mock.patch.object(sessions, "sys", types.SimpleNamespace(platform=platform, stderr=io.StringIO())), \
+                    mock.patch.dict(os.environ, environment), \
+                    mock.patch.object(sessions.shutil, "which", return_value=str(launcher)), \
+                    mock.patch.object(sessions, "run_resume") as run:
+                run.return_value.returncode = 0
+                self.assertEqual(sessions.launch_session(session, args), 0)
+                message = sessions.sys.stderr.getvalue()
+                if opens:
+                    self.assertEqual(run.call_args.args[0], ["/usr/bin/open", "-a", str(app)])
+                    self.assertIn("select this session there: Find me", message)
+                    # COPY and SAVE use this command.
+                    self.assertEqual(sessions.prepare_launch(session, args)[0][:3], [str(launcher), "--id", "chosen"])
+                else:
+                    self.assertEqual(run.call_args.args[0][0], str(launcher))
+                    self.assertIn("Resuming", message)
+
+    def test_opencode_desktop_opens_app_only_when_it_can(self):
+        home = self.root / "home"
+        store = home / ".local" / "share" / "opencode"
+        app = home / "Applications" / "OpenCode.app"
+        store.mkdir(parents=True)
+        app.mkdir(parents=True)
+        launcher = self.recorder(self.root / "bin" / "opencode", self.root / "unused.json")
+        real_is_dir = Path.is_dir
+        link = ["/usr/bin/open", "-a", str(app), "opencode://session/ses_1aB"]
+        for label, changes, platform, root, installed, opens in (
+            ("available", {}, "darwin", store, True, True),
+            ("subagent", {"subagent": True}, "darwin", store, True, False),
+            ("other platform", {}, "linux", store, True, False),
+            ("other store", {}, "darwin", self.root / "other" / "opencode", True, False),
+            ("not installed", {}, "darwin", store, False, False),
+            ("unsafe id", {"id": "ses_1?x=/y"}, "darwin", store, True, False),
+        ):
+            session = sessions.Session(**{"tool": "opencode", "id": "ses_1aB", "directory": str(self.work), **changes})
+            args = sessions.parser().parse_args(["--opencode-home", str(root)])
+
+            def is_dir(path):
+                if path.name == "OpenCode.app":
+                    return installed and path == app
+                return real_is_dir(path)
+
+            with self.subTest(label), mock.patch.object(sessions.Path, "home", return_value=home), \
+                    mock.patch.object(sessions.Path, "is_dir", is_dir), \
+                    mock.patch.object(sessions, "sys", types.SimpleNamespace(platform=platform)), \
+                    mock.patch.object(sessions.shutil, "which", return_value=str(launcher)):
+                # The origin is unknown, so the terminal stays the default.
+                self.assertEqual(sessions.launch_targets(session, args), ["cli", "desktop"] if opens else ["cli"])
+                self.assertEqual(sessions.prepare_launch(session, args)[0], [str(launcher), "--session", session.id])
+                if opens:
+                    command, directory, environment = sessions.prepare_launch(session, args, "desktop")
+                    self.assertEqual(command, link)
+                    self.assertIn("opencode://session/ses_1aB", sessions.launch_context(command, directory, environment)[0])
+                else:
+                    with self.assertRaisesRegex(ValueError, "desktop app"):
+                        sessions.prepare_launch(session, args, "desktop")
+
+    def test_launch_option_chooses_desktop_or_cli(self):
+        launcher = self.recorder(self.root / "bin" / "tool", self.root / "unused.json")
+        thread = "019ab6e2-0000-7c90-ae35-2f84d1b96370"
+        home = self.root / "home"
+        (home / ".codex").mkdir(parents=True)
+        link = ["/usr/bin/open", f"codex://threads/{thread}"]
+        for tool, origin, launch, expected in (
+            ("claude", "Desktop", "cli", [str(launcher), "--resume", thread]),
+            ("claude", "CLI", "desktop", [str(launcher), "--desktop", "--resume", thread]),
+            ("codex", "Desktop", "cli", [str(launcher), "resume", thread]),
+            ("codex", "CLI", "desktop", link), ("omp", "CLI", "desktop", None),
+        ):
+            session = sessions.Session(tool, thread, str(self.work), origin=origin)
+            args = sessions.parser().parse_args(["--codex-home", str(home / ".codex"), "--launch", launch])
+            with self.subTest(tool=tool, launch=launch), \
+                    mock.patch.object(sessions.Path, "home", return_value=home), \
+                    mock.patch.object(sessions, "sys", types.SimpleNamespace(platform="darwin", stderr=io.StringIO())), \
+                    mock.patch.object(sessions.shutil, "which", return_value=str(launcher)), \
+                    mock.patch.object(sessions, "run_resume") as run:
+                run.return_value.returncode = 0
+                self.assertEqual(sessions.launch_session(session, args), 0 if expected else 1)
+                if expected:
+                    self.assertEqual(run.call_args.args[0][:len(expected)], expected)
+                else:
+                    run.assert_not_called()
+                    self.assertIn("cannot be opened in a desktop app", sessions.sys.stderr.getvalue())
+
+    def test_claude_config_dir_is_set_only_for_a_non_default_store(self):
+        # Setting the variable, even to the default directory, selects another sign-in.
+        marker = self.root / "claude-config.json"
+        launcher = self.recorder(self.root / "bin" / "claude", marker)
+        home = self.root / "home"
+        default, other = home / ".claude", self.root / "other-claude"
+        default.mkdir(parents=True)
+        other.mkdir()
+        alias = self.root / "claude-alias"
+        alias.symlink_to(default)
+        session = sessions.Session("claude", "chosen", str(self.work), origin="Desktop")
+        for label, inherited, selected, expected in (
+            ("default", None, default, None),
+            ("empty", "", default, None),
+            ("explicit default overrides another store", str(other), default, None),
+            ("inherited default is kept", str(default), default, str(default)),
+            ("inherited spelling is kept", str(alias), default, str(alias)),
+            ("inherited other store is kept", str(other), other, str(other)),
+            ("custom", None, other, str(other.resolve())),
+        ):
+            environment = {key: value for key, value in os.environ.items() if key != "CLAUDE_CONFIG_DIR"}
+            if inherited is not None:
+                environment["CLAUDE_CONFIG_DIR"] = inherited
+            args = sessions.parser().parse_args(["--claude-home", str(selected)])
+            with self.subTest(label), mock.patch.dict(os.environ, environment, clear=True), \
+                    mock.patch.object(sessions.Path, "home", return_value=home), \
+                    mock.patch.object(sessions.shutil, "which", return_value=str(launcher)):
+                command, directory, environment = sessions.prepare_launch(session, args)
+                expression, script = sessions.launch_context(command, directory, environment)
+                saved = self.root / "claude-config.sh"
+                saved.write_text(script, encoding="utf-8")
+                saved.chmod(0o700)
+                # A later shell may have another store selected.
+                later = {**os.environ, "CLAUDE_CONFIG_DIR": "/wrong-store"}
+                for run in (lambda: sessions.run_resume(command, directory, environment),
+                            lambda: subprocess.run(["/bin/sh", "-c", expression], env=later, check=False),
+                            lambda: subprocess.run([str(saved)], env=later, check=False)):
+                    marker.unlink(missing_ok=True)
+                    self.assertEqual(run().returncode, 0)
+                    self.assertEqual(self.read_marker(marker)["env"].get("CLAUDE_CONFIG_DIR"), expected)
 
     def test_copy_and_save_do_not_lookup_helpers_in_project(self):
         origin = self.root / "origin"
@@ -330,6 +523,46 @@ class RecordTests(FixtureMixin, unittest.TestCase):
         self.assertEqual(sessions.timestamp(1_700_000_000_000), 1_700_000_000.0)
         self.assertEqual(sessions.timestamp("1970-01-01T00:00:01Z"), 1.0)
 
+    def claude_titles(self):
+        store = sessions.Store()
+        store.claude(self.roots["claude"])
+        self.assertEqual(store.warnings, [])
+        return {session.id: session.title for session in store.sessions.values()}
+
+    def test_claude_title_precedence(self):
+        project = self.roots["claude"] / "projects/demo"
+        custom, generated, summary = {"customTitle": "Chosen"}, {"aiTitle": "Generated"}, {"summary": "Summary"}
+        for sid, rows in (("custom", (custom, generated, summary)), ("ai", (generated, summary)),
+                          ("summary", (summary,)), ("indexed", (generated,)), ("renamed", (custom,))):
+            self.jsonl(project / f"{sid}.jsonl", {"sessionId": sid, "cwd": str(self.work)}, *rows)
+        self.document(project / "sessions-index.json", {"entries": [
+            {"sessionId": "indexed", "customTitle": "Index choice"},
+            {"sessionId": "renamed", "customTitle": "Old choice"},
+            {"sessionId": "index-ai", "aiTitle": "Index generated", "summary": "Summary"},
+        ]})
+        self.assertEqual(self.claude_titles(), {
+            "custom": "Chosen", "ai": "Generated", "summary": "Summary",
+            "indexed": "Index choice", "renamed": "Chosen", "index-ai": "Index generated",
+        })
+
+    def test_claude_fork_stays_separate_from_its_parent(self):
+        project = self.roots["claude"] / "projects/demo"
+        parent = {"sessionId": "parent", "cwd": str(self.work)}
+        self.jsonl(project / "parent.jsonl", parent, {"sessionId": "parent", "customTitle": "Parent"})
+        self.jsonl(project / "fork.jsonl", parent, {"sessionId": "parent", "customTitle": "Parent"},
+                   {"sessionId": "fork", "customTitle": "Fork"}, parent)
+        self.assertEqual(self.claude_titles(), {"parent": "Parent", "fork": "Fork"})
+
+    def test_claude_titles_after_metadata_scan_are_used(self):
+        project = self.roots["claude"] / "projects/demo"
+        filler = [{"sessionId": "long", "text": "x" * 8192}] * 300
+        path = self.jsonl(project / "long.jsonl", {"sessionId": "long", "customTitle": "Before"},
+                          *filler, {"customTitle": "Middle"}, {"customTitle": "After"}, {"text": '"customTitle"'})
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write('{"customTitle": "Incomplete')
+        self.assertGreater(path.stat().st_size, sessions.MAX_TITLE_TAIL_BYTES)
+        self.assertEqual(self.claude_titles(), {"long": "After"})
+
     def test_malformed_provider_records_do_not_hide_healthy_sessions(self):
         codex = self.roots["codex"]
         self.jsonl(codex / "session_index.jsonl", {"id": ["bad"]},
@@ -402,6 +635,8 @@ class RecordTests(FixtureMixin, unittest.TestCase):
                          ("codex-db-ide", str(self.work), "vscode", "codex-tui"))
             conn.execute("INSERT INTO threads VALUES (?, ?, ?, ?)",
                          ("codex-db-desktop", str(self.work), "Codex Desktop", None))
+            conn.execute("INSERT INTO threads VALUES (?, ?, ?, ?)",
+                         ("codex-app", str(self.work), "vscode", "Codex Desktop"))
         self.jsonl(codex / "sessions" / "rollout.jsonl", {
             "type": "session_meta",
             "payload": {"id": "codex-rollout", "cwd": str(self.work), "originator": "codex_cli_rs"},
@@ -426,20 +661,21 @@ class RecordTests(FixtureMixin, unittest.TestCase):
         self.document(opencode / "unknown.json", {"id": "opencode-unknown", "directory": str(self.work),
                                                   "title": "OpenCode", "time": {"updated": 1000}})
         self.jsonl(self.roots["omp"] / "sessions" / "bucket" / "unknown.jsonl",
-                   {"type": "session", "id": "omp-unknown", "cwd": str(self.work), "title": "OMP"})
+                   {"type": "session", "id": "omp-cli", "cwd": str(self.work), "title": "OMP"})
         self.args.tool = ["codex", "claude", "opencode", "omp", "cline"]
         store = sessions.collect(self.args)
         expected = {
             ("codex", "codex-db-cli"): "CLI",
             ("codex", "codex-db-ide"): "IDE",
             ("codex", "codex-db-desktop"): "Desktop",
+            ("codex", "codex-app"): "Desktop",
             ("codex", "codex-rollout"): "CLI",
             ("claude", "claude-cli"): "CLI",
             ("claude", "claude-ide"): "IDE",
             ("claude", "claude-sdk"): "SDK",
             ("cline", "cline-cli"): "CLI",
             ("opencode", "opencode-unknown"): "Unknown",
-            ("omp", "omp-unknown"): "Unknown",
+            ("omp", "omp-cli"): "CLI",
         }
         for key, origin in expected.items():
             with self.subTest(session=key):
@@ -709,7 +945,83 @@ class TUITests(FixtureMixin, unittest.IsolatedAsyncioTestCase):
             details = "\n".join(line.text for line in app.query_one("#details", RichLog).lines)
             self.assertIn("No matching sessions.", details)
 
-    async def test_copy_save_and_cancel_preserve_context_without_launching(self):
+    async def test_cline_desktop_dialog_runs_app_and_copies_terminal_command(self):
+        launcher = self.recorder(self.root / "bin" / "cline", self.root / "unused.json")
+        store = sessions.Store()
+        store.add(sessions.Session("cline", "chosen", str(self.work), "Find me", origin="Desktop"))
+        opener = ["/usr/bin/open", "-a", "/Applications/Cline.app"]
+        app = sessions.create_tui_app(store, self.args)
+        with mock.patch.object(sessions.shutil, "which", return_value=str(launcher)), \
+                mock.patch.object(sessions, "sys", types.SimpleNamespace(platform="linux")), \
+                mock.patch.object(sessions, "cline_desktop_command", return_value=opener), \
+                mock.patch.object(app, "copy_to_clipboard") as clipboard, \
+                mock.patch.object(app, "suspend", contextlib.nullcontext), \
+                mock.patch.object(sessions, "run_resume") as run:
+            run.return_value.returncode = 0
+            async with app.run_test(size=(130, 40)) as pilot:
+                await pilot.press("enter")
+                await pilot.pause()
+                self.assertIn("select this session there: Find me", app.screen.note)
+                self.assertTrue(app.screen.query_one("#launch-note").display)
+                await pilot.click("#launch-copy")
+                await pilot.click("#launch-run")
+                await pilot.pause()
+        self.assertIn("--id chosen --tui", clipboard.call_args.args[0])
+        self.assertNotIn("Cline.app", clipboard.call_args.args[0])
+        self.assertEqual(run.call_args.args[0], opener)
+
+    async def test_dialog_switches_between_desktop_and_cli(self):
+        launcher = self.recorder(self.root / "bin" / "claude", self.root / "unused.json")
+        desktop, terminal = [str(launcher), "--desktop", "--resume", "chosen"], [str(launcher), "--resume", "chosen"]
+        for label, origin, launch, keys, expected in (
+            ("desktop first", "Desktop", "auto", (), desktop), ("cli first", "CLI", "auto", (), terminal),
+            ("change to cli", "Desktop", "auto", ("c",), terminal), ("change to desktop", "CLI", "auto", ("d",), desktop),
+            ("change back", "Desktop", "auto", ("c", "d"), desktop), ("option", "Desktop", "cli", (), terminal),
+        ):
+            store = sessions.Store()
+            store.add(sessions.Session("claude", "chosen", str(self.work), "Task", origin=origin))
+            args = sessions.parser().parse_args(self.flags + ["--launch", launch])
+            app = sessions.create_tui_app(store, args)
+            with self.subTest(label), mock.patch.object(sessions.shutil, "which", return_value=str(launcher)), \
+                    mock.patch.object(sessions, "sys", types.SimpleNamespace(platform="darwin")), \
+                    mock.patch.object(app, "suspend", contextlib.nullcontext), \
+                    mock.patch.object(sessions, "run_resume") as run:
+                run.return_value.returncode = 0
+                async with app.run_test(size=(130, 40)) as pilot:
+                    await pilot.press("enter")
+                    await pilot.pause()
+                    for key in keys:
+                        await pilot.press(key)
+                        await pilot.pause()
+                    dialog = app.screen
+                    self.assertFalse(dialog.query_one("#launch-note").display)
+                    self.assertEqual("--desktop" in dialog.command, "--desktop" in expected)
+                    self.assertEqual(dialog.command + "\n", dialog.script.partition("\n")[2])
+                    await pilot.press("enter")
+                    await pilot.pause()
+                self.assertEqual(run.call_args.args[0], expected)
+
+    async def test_dialog_has_no_choice_when_only_cli_is_available(self):
+        launcher = self.recorder(self.root / "bin" / "omp2", self.root / "unused.json")
+        store = sessions.Store()
+        store.add(sessions.Session("omp", "chosen", str(self.work), "Task", origin="CLI"))
+        app = sessions.create_tui_app(store, self.args)
+        with mock.patch.object(sessions.shutil, "which", return_value=str(launcher)):
+            async with app.run_test(size=(130, 40)) as pilot:
+                await pilot.press("enter")
+                await pilot.pause()
+                self.assertFalse(app.screen.query("#launch-target"))
+                await pilot.press("d")
+                self.assertEqual(app.screen.target, "cli")
+
+    async def test_copy_uses_terminal_clipboard(self):
+        await self.check_copy_save_and_cancel("linux")
+
+    async def test_copy_uses_pbcopy_on_macos(self):
+        await self.check_copy_save_and_cancel("darwin")
+
+    async def check_copy_save_and_cancel(self, platform):
+        """Preserve launch context without launching or touching the real clipboard."""
         marker = self.root / "tui-launch.json"
         self.recorder(self.root / "bin" / "omp2", marker)
         store = sessions.Store()
@@ -729,6 +1041,8 @@ class TUITests(FixtureMixin, unittest.IsolatedAsyncioTestCase):
             app = sessions.create_tui_app(store, self.args)
             self.assertEqual(app.TITLE, "mwt-sessions")
             with mock.patch.object(app, "copy_to_clipboard") as clipboard, \
+                    mock.patch.object(sessions, "sys", types.SimpleNamespace(platform=platform)), \
+                    mock.patch.object(sessions.subprocess, "run") as pbcopy, \
                     mock.patch.object(sessions.tempfile, "mkstemp", side_effect=capture_tempfile), \
                     mock.patch.object(sessions, "run_resume", side_effect=AssertionError("cancel launched child")):
                 async with app.run_test(size=(130, 40)) as pilot:
@@ -739,26 +1053,33 @@ class TUITests(FixtureMixin, unittest.IsolatedAsyncioTestCase):
                     await pilot.click("#launch-cancel")
                     await pilot.pause()
                     self.assertFalse(marker.exists())
+            if platform == "darwin":
+                clipboard.assert_not_called()
+                pbcopy.assert_called_once()
+                self.assertEqual(pbcopy.call_args.args[0], ["pbcopy"])
+                expression = pbcopy.call_args.kwargs["input"]
+            else:
+                pbcopy.assert_not_called()
                 clipboard.assert_called_once()
-                self.assertEqual(len(saved_paths), 1)
-                saved = saved_paths[0]
-                self.assertTrue(saved.name.startswith("mwt-sessions-"))
-                self.assertEqual(saved.suffix, ".sh")
-                self.assertEqual(saved.stat().st_mode & 0o777, 0o700)
                 expression = clipboard.call_args.args[0]
-                script = saved.read_text(encoding="utf-8")
-                self.assertNotIn("tui-private-value", expression + script)
-                self.assertNotIn("SECRET=", expression + script)
-                for command in (["/bin/sh", "-c", expression], [str(saved)]):
-                    marker.unlink(missing_ok=True)
-                    self.assertEqual(subprocess.run(command, check=False).returncode, 0)
-                    actual = self.read_marker(marker)
-                    self.assertEqual(actual["cwd"], str(self.work))
-                    self.assertEqual(actual["argv"], ["--resume", "tui 'session'"])
-                    self.assertEqual(actual["env"]["PI_CODING_AGENT_DIR"], str(self.roots["omp"]))
-                    self.assertNotIn("OMP_PROFILE", actual["env"])
-                    self.assertNotIn("PI_PROFILE", actual["env"])
-                    self.assertEqual(actual["env"]["SECRET"], "tui-private-value")
+            self.assertEqual(len(saved_paths), 1)
+            saved = saved_paths[0]
+            self.assertTrue(saved.name.startswith("mwt-sessions-"))
+            self.assertEqual(saved.suffix, ".sh")
+            self.assertEqual(saved.stat().st_mode & 0o777, 0o700)
+            script = saved.read_text(encoding="utf-8")
+            self.assertNotIn("tui-private-value", expression + script)
+            self.assertNotIn("SECRET=", expression + script)
+            for command in (["/bin/sh", "-c", expression], [str(saved)]):
+                marker.unlink(missing_ok=True)
+                self.assertEqual(subprocess.run(command, check=False).returncode, 0)
+                actual = self.read_marker(marker)
+                self.assertEqual(actual["cwd"], str(self.work))
+                self.assertEqual(actual["argv"], ["--resume", "tui 'session'"])
+                self.assertEqual(actual["env"]["PI_CODING_AGENT_DIR"], str(self.roots["omp"]))
+                self.assertNotIn("OMP_PROFILE", actual["env"])
+                self.assertNotIn("PI_PROFILE", actual["env"])
+                self.assertEqual(actual["env"]["SECRET"], "tui-private-value")
 
 
 if __name__ == "__main__":

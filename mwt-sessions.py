@@ -14,6 +14,7 @@ import gzip
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import sqlite3
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import uuid
 import zlib
 from copy import copy
 from contextlib import closing
@@ -30,11 +32,12 @@ from pathlib import Path
 
 
 TOOLS = ("codex", "claude", "opencode", "omp", "cline")
-VERSION = "v00.00.09"
-BUILD_TIMESTAMP = "2026-12-26T20:54:19Z"
+VERSION = "v00.00.10"
+BUILD_TIMESTAMP = "2026-12-26T23:51:25Z"
 MAX_RECORD_BYTES = 1024 * 1024
 MAX_SCAN_BYTES = 16 * 1024 * 1024
 MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
+MAX_TITLE_TAIL_BYTES = 1024 * 1024
 MAX_METADATA_DEPTH = 32
 MAX_WARNINGS = 256
 
@@ -105,6 +108,12 @@ def origin_label(value):
     if tokens & {"cli", "tui", "terminal", "shell", "exec"}:
         return "CLI"
     return "Unknown"
+
+
+def codex_origin(metadata):
+    """Prefer an explicit Desktop originator; Codex Desktop records its source as vscode."""
+    source, originator = (origin_label(metadata.get(field)) for field in ("source", "originator"))
+    return originator if originator == "Desktop" or source == "Unknown" else source
 
 
 def cline_title(value, limit=0):
@@ -220,6 +229,29 @@ class Store:
         except (OSError, EOFError, zlib.error) as exc:
             self.warn(f"{path}: {getattr(exc, 'strerror', None) or exc}")
 
+    def latest_titles(self, path):
+        """Find Claude's newest titles, which are appended beyond the metadata scan."""
+        titles = {}
+        try:
+            with path.open("rb") as stream:
+                start = max(0, stream.seek(0, os.SEEK_END) - MAX_TITLE_TAIL_BYTES)
+                stream.seek(start)
+                lines = stream.read(MAX_TITLE_TAIL_BYTES).split(b"\n")
+        except OSError as exc:
+            self.warn(f"{path}: {exc.strerror or exc}")
+            return titles
+        # Starting partway through the file normally cuts the first record.
+        for line in lines[1:] if start else lines:
+            if b'"customTitle"' not in line and b'"aiTitle"' not in line:
+                continue
+            try:
+                row = self.record(json.loads(line), path) or {}
+            except (ValueError, RecursionError):
+                continue  # A live session may be partway through writing a record.
+            for field in ("customTitle", "aiTitle"):
+                titles[field] = row.get(field) or titles.get(field)
+        return titles
+
     def document(self, path):
         try:
             with path.open("rb") as stream:
@@ -257,9 +289,7 @@ class Store:
                 path = row.get("rollout_path") or ""
                 if path:
                     known_paths.add(str(Path(path).resolve()))
-                origin = origin_label(row.get("source"))
-                if origin == "Unknown":
-                    origin = origin_label(row.get("originator"))
+                origin = codex_origin(row)
                 self.add(Session("codex", row["id"], row.get("cwd") or "", row.get("name") or row.get("title") or "", timestamp(row.get("updated_at_ms") or row.get("updated_at")), bool(row.get("archived")), "subagent" in str(row.get("source", "")).lower(), path or str(db), origin))
         # The index supplies names for older rollouts without database entries.
         titles = {row.get("id"): row for row in self.objects(root / "session_index.jsonl")}
@@ -275,9 +305,7 @@ class Store:
                         continue
                     sid = meta.get("id") or meta.get("session_id") or path.stem
                     index = titles.get(sid, {})
-                    origin = origin_label(meta.get("source"))
-                    if origin == "Unknown":
-                        origin = origin_label(meta.get("originator"))
+                    origin = codex_origin(meta)
                     self.add(Session("codex", sid, meta.get("cwd") or "", index.get("thread_name") or meta.get("title") or "", max(timestamp(index.get("updated_at")), path.stat().st_mtime), archived, "subagent" in str(meta.get("source", "")).lower(), str(path), origin))
                     break
         for sid, row in titles.items():
@@ -301,29 +329,36 @@ class Store:
             for row in doc.get("entries", []):
                 if not isinstance(row, dict) or not row.get("sessionId"):
                     continue
-                self.add(Session("claude", row["sessionId"], row.get("projectPath") or doc.get("originalPath") or "", row.get("customTitle") or row.get("summary") or "", timestamp(row.get("modified") or row.get("created")), False, bool(row.get("isSidechain")), row.get("fullPath") or str(path), origin_label(row.get("entrypoint"))))
+                self.add(Session("claude", row["sessionId"], row.get("projectPath") or doc.get("originalPath") or "", row.get("customTitle") or row.get("aiTitle") or row.get("summary") or "", timestamp(row.get("modified") or row.get("created")), False, bool(row.get("isSidechain")), row.get("fullPath") or str(path), origin_label(row.get("entrypoint"))))
         for path in projects.rglob("*.jsonl"):
             # Only transcripts, including nested subagents; tool result files are ignored.
             if path.parent.parent != projects and path.parent.name != "subagents":
                 continue
-            sid, directory, title, origin = path.stem, "", "", "Unknown"
+            # The filename is the session ID. Forks and subagents also contain
+            # records with their parent's sessionId, which must not replace it.
+            sid, directory, origin = path.stem, "", "Unknown"
+            custom_title = ai_title = summary = ""
             subagent = path.parent.name == "subagents"
             for row in self.objects(path, 256):
-                # Subagents share their parent's sessionId but have distinct file IDs.
-                if not subagent:
-                    sid = row.get("sessionId") or sid
                 directory = directory or row.get("cwd") or ""
-                title = row.get("customTitle") or row.get("summary") or title
+                custom_title = row.get("customTitle") or custom_title
+                ai_title = row.get("aiTitle") or ai_title
+                summary = row.get("summary") or summary
                 if origin == "Unknown":
                     origin = origin_label(row.get("entrypoint"))
                 subagent |= bool(row.get("isSidechain"))
+            latest = self.latest_titles(path)
+            custom_title = latest.get("customTitle") or custom_title
+            ai_title = latest.get("aiTitle") or ai_title
             custom = path.parent / path.stem / "custom-title.json"
             if custom.exists():
-                title = self.document(custom).get("customTitle") or title
+                custom_title = self.document(custom).get("customTitle") or custom_title
+            title = custom_title or ai_title or summary
             fallback = history.get(sid)
             self.add(Session("claude", sid, directory or (fallback.directory if fallback else ""), title, path.stat().st_mtime, False, subagent, str(path), origin))
-            if title:
-                self.sessions[("claude", sid)].title = title
+            # Generated titles fill gaps; only a chosen title replaces the index's.
+            if custom_title and ("claude", sid) in self.sessions:
+                self.sessions[("claude", sid)].title = custom_title
         for session in history.values():
             self.add(session)
 
@@ -380,7 +415,8 @@ class Store:
                 # The gzip archive timestamp records the move, not session activity.
                 if path.suffix != ".gz":
                     updated = max(updated, path.stat().st_mtime)
-                self.add(Session("omp", str(header["id"]), header.get("cwd") or "", title or header.get("title") or "", updated, archived, len(parts) > 2, str(path)))
+                # OMP is a terminal application and records no origin of its own.
+                self.add(Session("omp", str(header["id"]), header.get("cwd") or "", title or header.get("title") or "", updated, archived, len(parts) > 2, str(path), "CLI"))
 
     def cline(self, data, *, isolated=False):
         # Cline keeps authoritative metadata in data/db/sessions.db and mirrors
@@ -524,13 +560,116 @@ def cline_data(args):
     return Path(os.environ.get("CLINE_DATA_DIR") or Path(args.cline_home).expanduser() / "data").expanduser()
 
 
-def prepare_launch(session, args):
-    """Validate and build an interactive resume command without a shell."""
+def set_claude_config(environment, claude_home):
+    """Select a Claude store without signing the user out of the default one.
+
+    Claude Code keeps a separate sign-in for each CLAUDE_CONFIG_DIR value, even
+    one naming the default directory. Set it only when the store requires it.
+    """
+    home = claude_home.expanduser().resolve()
+    inherited = environment.get("CLAUDE_CONFIG_DIR")
+    if inherited and os.path.isabs(inherited) and Path(inherited).resolve() == home:
+        return
+    if home == (Path.home() / ".claude").resolve():
+        environment.pop("CLAUDE_CONFIG_DIR", None)
+    else:
+        environment["CLAUDE_CONFIG_DIR"] = str(home)
+
+
+def installed_app(name):
+    """Find a macOS app in the usual folders."""
+    for folder in (Path("/Applications"), Path.home() / "Applications"):
+        if (folder / name).is_dir():
+            return str(folder / name)
+    return None
+
+
+def opencode_desktop_command(session, args):
+    """Open a session in the OpenCode app on macOS, or return None if it cannot."""
+    if session.tool != "opencode" or session.subagent or sys.platform != "darwin":
+        return None
+    # The app reads only its own default store.
+    if args.opencode_home.expanduser().resolve() != (Path.home() / ".local" / "share" / "opencode").resolve():
+        return None
+    if not re.fullmatch(r"ses_[A-Za-z0-9]+", session.id):
+        return None
+    app = installed_app("OpenCode.app")
+    return ["/usr/bin/open", "-a", app, f"opencode://session/{session.id}"] if app else None
+
+
+def codex_desktop_command(session, codex_home):
+    """Open a thread in the Codex app on macOS, or return None if it cannot."""
+    if session.tool != "codex" or session.subagent or sys.platform != "darwin":
+        return None
+    # The app reads only its own default store and accepts only UUIDs in links.
+    if codex_home != (Path.home() / ".codex").resolve():
+        return None
+    try:
+        thread = uuid.UUID(session.id)
+    except ValueError:
+        return None
+    return ["/usr/bin/open", f"codex://threads/{thread}"] if str(thread) == session.id.lower() else None
+
+
+def cline_desktop_command(session, args):
+    """Open the Cline app on macOS for its own sessions, or return None if it cannot.
+
+    The app offers no link or argument for opening a particular session.
+    """
+    if session.tool != "cline" or session.origin != "Desktop" or session.subagent or sys.platform != "darwin":
+        return None
+    # The app shows only its own default store.
+    if (cline_data(args).resolve() != (Path.home() / ".cline" / "data").resolve()
+            or os.environ.get("CLINE_SESSION_DATA_DIR") or os.environ.get("CLINE_DB_DATA_DIR")):
+        return None
+    app = installed_app("Cline.app")
+    return ["/usr/bin/open", "-a", app] if app else None
+
+
+def cline_desktop_note(session):
+    title = clean(session.title) or session.id
+    return f"Cline cannot open a chosen session in its app. Run opens the app; select this session there: {title}"
+
+
+def launch_targets(session, args):
+    """List where a session can open, starting with where it came from."""
+    if session.tool == "claude":
+        desktop = not session.subagent and (session.origin == "Desktop" or sys.platform == "darwin")
+    elif session.tool == "codex":
+        desktop = codex_desktop_command(session, args.codex_home.expanduser().resolve())
+    elif session.tool == "opencode":
+        desktop = opencode_desktop_command(session, args)
+    else:
+        desktop = cline_desktop_command(session, args)
+    if not desktop:
+        return ["cli"]
+    return ["desktop", "cli"] if session.origin == "Desktop" else ["cli", "desktop"]
+
+
+def launch_plan(session, args, target):
+    """Return what Run executes, what COPY and SAVE keep, its context, and a note."""
+    command, directory, environment = prepare_launch(session, args, target)
+    app_command = cline_desktop_command(session, args) if target == "desktop" else None
+    if app_command:
+        return app_command, command, directory, environment, cline_desktop_note(session)
+    return command, command, directory, environment, ""
+
+
+def prepare_launch(session, args, target=None):
+    """Validate and build a resume command without a shell; default to the session's origin."""
+    targets = launch_targets(session, args)
+    target = target or targets[0]
+    if target not in targets:
+        raise ValueError(f"This {session.tool} session cannot be opened in a desktop app.")
     if not session.directory:
         raise ValueError("This session has no recorded working directory.")
     directory = Path(session.directory).expanduser().resolve()
     if not directory.is_dir():
         raise ValueError(f"Working directory no longer exists: {directory}")
+    if session.tool == "codex" and target == "desktop":
+        return codex_desktop_command(session, args.codex_home.expanduser().resolve()), directory, os.environ.copy()
+    if session.tool == "opencode" and target == "desktop":
+        return opencode_desktop_command(session, args), directory, os.environ.copy()
     launcher = "omp2" if session.tool == "omp" else session.tool
     executable = shutil.which(launcher)
     if not executable:
@@ -561,12 +700,13 @@ def prepare_launch(session, args):
                 command.extend(("--config", f"model_provider={json.dumps(provider)}"))
     elif session.tool == "claude":
         # Nested agent transcripts have file IDs rather than resumable session UUIDs.
-        target = str(Path(session.source).resolve()) if session.subagent and Path(session.source).is_file() else session.id
+        resume = str(Path(session.source).resolve()) if session.subagent and Path(session.source).is_file() else session.id
         command = [executable]
-        if session.origin == "Desktop":
+        # Claude Desktop accepts only session IDs, so subagents resume in the terminal.
+        if target == "desktop":
             command.append("--desktop")
-        command.extend(("--resume", target))
-        environment["CLAUDE_CONFIG_DIR"] = str(args.claude_home.expanduser().resolve())
+        command.extend(("--resume", resume))
+        set_claude_config(environment, args.claude_home)
     elif session.tool == "opencode":
         command = [executable, "--session", session.id]
         root = args.opencode_home.expanduser().resolve()
@@ -577,8 +717,8 @@ def prepare_launch(session, args):
         # A path also resumes subagent transcripts and archived sessions,
         # where an ID prefix may be ambiguous or not indexed.
         source = Path(session.source).expanduser()
-        target = str(source.resolve()) if session.source and source.is_file() else session.id
-        command = [executable, "--resume", target]
+        resume = str(source.resolve()) if session.source and source.is_file() else session.id
+        command = [executable, "--resume", resume]
         # An explicit agent dir applies to the default profile; a named profile
         # in the environment would otherwise take precedence over it.
         environment.pop("OMP_PROFILE", None)
@@ -601,6 +741,7 @@ def launch_context(command, directory, environment):
     launcher = Path(command[0]).name
     keys = {
         "codex": ("CODEX_HOME",),
+        "open": (),
         "claude": ("CLAUDE_CONFIG_DIR",),
         "opencode": ("XDG_DATA_HOME",),
         "omp2": ("PI_CODING_AGENT_DIR",),
@@ -666,8 +807,12 @@ def run_last_session(store, args):
 
 def launch_session(session, args):
     try:
-        command, directory, environment = prepare_launch(session, args)
-        print(f"Resuming {session.tool}: {clean(session.title)} ({clean(session.id)})", file=sys.stderr, flush=True)
+        target = launch_targets(session, args)[0] if args.launch == "auto" else args.launch
+        command, _, directory, environment, note = launch_plan(session, args, target)
+        if note:
+            print(note, file=sys.stderr, flush=True)
+        else:
+            print(f"Resuming {session.tool}: {clean(session.title)} ({clean(session.id)})", file=sys.stderr, flush=True)
         code = run_resume(command, directory, environment).returncode
         return code if code >= 0 else 128 - code
     except (ValueError, OSError) as exc:
@@ -687,7 +832,7 @@ def create_tui_app(store, args):
     from textual.containers import Horizontal, Vertical
     from textual.message import Message
     from textual.screen import ModalScreen
-    from textual.widgets import Button, DataTable, Footer, Input, RichLog, Select, Static
+    from textual.widgets import Button, DataTable, Footer, Input, RadioButton, RadioSet, RichLog, Select, Static
 
     # Each provider has a distinct accent and a lighter shade for metadata.
     palette = {
@@ -710,20 +855,29 @@ def create_tui_app(store, args):
         ("source", "Source", 60),
     )
 
-    class LaunchDialog(ModalScreen[bool]):
-        """Show the exact resume command and require confirmation before running it."""
+    class LaunchDialog(ModalScreen[str]):
+        """Choose Desktop or CLI, show the command, and confirm before running it."""
         CSS = """
         LaunchDialog { align: center middle; }
         #launch-dialog { width: 90%; max-width: 110; height: auto; max-height: 80%; padding: 1 2; border: round $accent; background: $surface; }
         #launch-command { height: auto; max-height: 12; margin: 1 0; padding: 1; border: round $secondary; }
+        #launch-target { layout: horizontal; width: auto; height: auto; margin-top: 1; }
+        #launch-target RadioButton { width: auto; margin-right: 2; }
+        #launch-note { height: auto; margin-top: 1; color: $warning; }
         #launch-buttons { height: 3; align-horizontal: right; }
         #launch-buttons Button { margin-left: 1; }
         """
 
-        BINDINGS = [("escape", "cancel", "Cancel")]
+        BINDINGS = [("escape", "cancel", "Cancel"), ("d", "target('desktop')", "Desktop"), ("c", "target('cli')", "CLI")]
 
-        def __init__(self, command, directory, environment):
+        def __init__(self, plans):
             super().__init__()
+            self.plans = plans
+            self.choose(next(iter(plans)))
+
+        def choose(self, target):
+            self.target = target
+            _, command, directory, environment, self.note = self.plans[target]
             self.command, self.script = launch_context(command, directory, environment)
             self.directory = str(directory)
 
@@ -731,6 +885,12 @@ def create_tui_app(store, args):
             with Vertical(id="launch-dialog"):
                 yield Static("Resume this session?", markup=False)
                 yield Static(f"Working directory: {self.directory}", markup=False)
+                if len(self.plans) > 1:
+                    with RadioSet(id="launch-target"):
+                        for target in self.plans:
+                            yield RadioButton("🖥️  Desktop (d)" if target == "desktop" else "⌨️  CLI (c)",
+                                              value=target == self.target, id=f"target-{target}")
+                yield Static(id="launch-note", markup=False)
                 yield Static(self.command, id="launch-command", markup=False)
                 with Horizontal(id="launch-buttons"):
                     yield Button("COPY", id="launch-copy")
@@ -739,7 +899,22 @@ def create_tui_app(store, args):
                     yield Button("Cancel", id="launch-cancel")
 
         def on_mount(self):
+            self.show_plan()
             self.query_one("#launch-run", Button).focus()
+
+        def show_plan(self):
+            note = self.query_one("#launch-note", Static)
+            note.display = bool(self.note)
+            note.update(f"⚠️  {self.note}\n\nCOPY and SAVE keep this terminal command, which resumes the exact session:")
+            self.query_one("#launch-command", Static).update(self.command)
+
+        def on_radio_set_changed(self, event: RadioSet.Changed):
+            self.choose(event.pressed.id.removeprefix("target-"))
+            self.show_plan()
+
+        def action_target(self, target):
+            if len(self.plans) > 1 and target in self.plans:
+                self.query_one(f"#target-{target}", RadioButton).value = True
 
         def on_button_pressed(self, event: Button.Pressed):
             event.stop()
@@ -765,10 +940,10 @@ def create_tui_app(store, args):
                 else:
                     self.notify(f"Saved {path}", timeout=8)
             elif event.button.id in ("launch-run", "launch-cancel"):
-                self.dismiss(event.button.id == "launch-run")
+                self.dismiss(self.target if event.button.id == "launch-run" else "")
 
         def action_cancel(self):
-            self.dismiss(False)
+            self.dismiss("")
 
     class SessionTable(DataTable):
         BINDINGS = [
@@ -952,21 +1127,23 @@ def create_tui_app(store, args):
             session = self.store.sessions.get(tuple(json.loads(event.key)))
             if session is None:
                 return
-            try:
-                command, directory, environment = prepare_launch(session, args)
-            except (ValueError, OSError) as exc:
-                self.notify(str(exc), title="Cannot resume session", severity="error", timeout=8)
+            plans, error = {}, None
+            for target in launch_targets(session, args):
+                try:
+                    plans[target] = launch_plan(session, args, target)
+                except (ValueError, OSError) as exc:
+                    error = error or exc
+            if args.launch in plans:
+                plans = {args.launch: plans[args.launch], **plans}
+            if not plans:
+                self.notify(str(error), title="Cannot resume session", severity="error", timeout=8)
                 return
-            self.push_screen(
-                LaunchDialog(command, directory, environment),
-                callback=lambda confirmed: self.resume_confirmed(
-                    confirmed, session, command, directory, environment
-                ),
-            )
+            self.push_screen(LaunchDialog(plans), callback=lambda target: self.resume_confirmed(target, session, plans))
 
-        def resume_confirmed(self, confirmed, session, command, directory, environment):
-            if not confirmed:
+        def resume_confirmed(self, target, session, plans):
+            if not target:
                 return
+            command, _, directory, environment, _ = plans[target]
             error, code = "", 0
             # Give the child the current terminal, then return to the browser.
             with self.suspend():
@@ -1021,6 +1198,7 @@ def parser():
     modes.add_argument("--run", metavar="SESSION", help="resume the newest session matching this title, without opening the TUI")
     modes.add_argument("--last", action="store_true", help="resume the newest session in the current directory, without opening the TUI")
     p.set_defaults(mode="tui")
+    p.add_argument("--launch", choices=("auto", "desktop", "cli"), default="auto", help="open resumed sessions in the desktop app or terminal; auto follows each session's origin, and the TUI lets you change it")
     p.add_argument("--tool", choices=TOOLS, action="append", help="include only this tool (repeatable)")
     p.add_argument("--directory", default="", help="case-insensitive directory substring")
     p.add_argument("--search", default="", help="match all words against tool, ID, directory, title and origin")

@@ -2,9 +2,9 @@
 
 A local terminal browser for saved Codex, Claude Code, OpenCode, OMP, and Cline
 sessions. Search and sort metadata, inspect recorded working directories, export
-lists, or resume a selected session with its installed CLI.
+lists, or resume a selected session in the terminal or, on macOS, in its desktop app.
 
-Current version: `v00.00.09`.
+Current version: `v00.00.10`. See [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 ## Homebrew installation
 
@@ -21,7 +21,8 @@ sessions --version
 `mwt-sessions` is the primary command; `sessions` is a symlink to it. Homebrew
 installs Python and the pinned Textual dependencies in a private environment;
 normal launches do not need uv or download dependencies. The relevant agent CLI
-is still required on `PATH` to resume a session. If another package already owns
+is still required on `PATH` to resume a session, except to open a Codex or OpenCode
+session in its desktop app. If another package already owns
 `sessions`, resolve that conflict deliberately rather than using force-overwrite.
 
 Source-checkout usage is documented below.
@@ -29,7 +30,8 @@ Source-checkout usage is documented below.
 ## Requirements and running from source
 
 - `uv`, which manages Python and dependencies automatically.
-- The relevant agent CLI on `PATH` only when resuming sessions.
+- The relevant agent CLI on `PATH` only when resuming sessions in the terminal, and
+  for Claude Code and Cline also when opening their desktop apps.
 
 The script declares Python 3.11+ and Textual (`>=6,<9`) in its inline metadata.
 On first launch, uv downloads Python if needed and installs the dependencies;
@@ -97,13 +99,37 @@ currently running processes.
 ## Session origin
 
 The `Origin` column reports `CLI`, `Desktop`, `IDE`, `SDK`, or `Unknown` using
-explicit provider metadata: Codex `source`/`originator`, Claude Code `entrypoint`,
-and Cline `source` when recorded. OpenCode, OMP, and older records without an
-explicit field show `Unknown`; the app never guesses from titles, directories, or
-installed applications. Origin is included in the details pane, search, sorting,
-and JSON/TSV exports, and is shown in plain listings. Resuming a Claude session
-with `Desktop` origin uses `claude --desktop --resume <id>` to open it in Claude
-Desktop; CLI and unknown-origin sessions keep the terminal resume command.
+explicit provider metadata: Codex `source`/`originator`, Claude Code
+`entrypoint`, and Cline `source` when recorded. A Codex Desktop `originator`
+takes precedence, because the app records its `source` as `vscode`. OMP sessions
+are always `CLI`, because OMP runs only in the terminal. OpenCode and older
+records without an explicit field show `Unknown`; the app never guesses from
+titles, directories, or installed applications. Origin is included in the
+details pane, search, sorting, and JSON/TSV exports, and is shown in plain
+listings.
+
+### Desktop or CLI
+
+When a session can open in both places, the resume dialog lets you choose
+**Desktop** (`d`) or **CLI** (`c`). The session's origin is selected first, and the
+command shown is the one COPY and SAVE keep. For `--run` and `--last`, use
+`--launch desktop` or `--launch cli`; the default, `auto`, follows the origin. In the
+TUI, `--launch` changes which choice is selected first.
+
+![Resume dialog with Desktop selected, a CLI alternative, the launch command, and COPY, SAVE, Run and Cancel buttons](docs/screenshots/resume.png)
+
+| Tool | Desktop choice | Offered for |
+| --- | --- | --- |
+| Claude Code | `claude --desktop --resume <id>` | All sessions on macOS; Desktop-origin sessions elsewhere |
+| Codex | `codex://threads/<id>` link | All sessions in the default store, on macOS |
+| OpenCode | `opencode://session/<id>` link | All sessions in the default store, on macOS with `OpenCode.app` installed |
+| Cline | Opens the app only; select the named session there | Desktop-origin sessions in the default store, on macOS with `Cline.app` installed |
+
+Subagents and OMP always use the terminal. OpenCode does not record where a session
+started, so its origin is `Unknown` and CLI is selected first. Claude Desktop must
+be signed in, and Claude refuses to open a session there while it is still open
+elsewhere. Cline has no way to open a chosen session in its app, so COPY and SAVE
+keep the terminal command for it.
 
 ## Supported stores
 
@@ -121,6 +147,10 @@ Override roots with `--codex-home`, `--claude-home`, `--opencode-home`,
 `CLINE_DIR`, and `CLINE_DATA_DIR`. Named OMP profiles use `OMP_PROFILE` or
 `PI_PROFILE` and can select a different default agent directory.
 
+Claude Code keeps a separate sign-in for each `CLAUDE_CONFIG_DIR` value, so resume,
+COPY, and SAVE set it only for a non-default `--claude-home` and otherwise keep the
+value you already use. For the default `~/.claude`, it is left unset.
+
 An explicit `--cline-data-dir` takes precedence over inherited
 `CLINE_SESSION_DATA_DIR` and `CLINE_DB_DATA_DIR` for discovery, resume, COPY, and
 SAVE. It selects the chosen data directory's `sessions` and `db` subdirectories.
@@ -135,7 +165,7 @@ or PageUp moves up one page. `<` selects the first row and `>` selects the last
 row. These navigation shortcuts apply while the table has focus; `<` and `>`
 remain normal characters in the search box. `s` cycles sort columns, `r`
 refreshes, and `q` or Ctrl+Q quits. Enter or double-click opens a resume
-confirmation; Run hands the terminal to the selected agent.
+confirmation; Run hands the terminal to the selected agent or opens its desktop app.
 
 These commands **immediately launch an agent without the confirmation dialog**:
 
@@ -151,7 +181,7 @@ uses the current configured model/provider rather than necessarily retaining the
 saved session's settings.
 
 COPY produces a fully shell-quoted launch expression that changes to the recorded
-working directory and executes the selected CLI with the relevant environment
+working directory and runs the command shown, with the relevant environment
 overrides and removals. SAVE uses the same launch context in a unique executable
 shell script (`mwt-sessions-*.sh`) in the standard temporary directory, with private
 `0700` permissions. Both preserve tool-specific settings, including removal of
@@ -175,7 +205,9 @@ reached, so sessions beyond that point may not appear. JSON documents larger tha
 container types are skipped with warnings while healthy records continue to be
 collected. Validated metadata is limited to 32 levels of nesting. Duplicate
 warnings are collapsed as they occur, and each collection retains at most 256
-warnings, including a suppression notice if that limit is reached. CLI warnings
+warnings, including a suppression notice if that limit is reached. Claude Code titles
+are also read from the last 1 MiB of each transcript, where renames are appended; a
+title you chose takes precedence over Claude's generated one. CLI warnings
 are sanitized for terminal display. These limits do not make untrusted session
 stores safe.
 
@@ -193,3 +225,7 @@ stores safe.
   personal configuration, logs, and caches out of published files. Use synthetic
   sessions for shared screenshots. `.gitignore` is not a security audit; inspect
   files before distributing them.
+
+## License
+
+[MIT](LICENSE)
