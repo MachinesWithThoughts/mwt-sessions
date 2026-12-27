@@ -4,7 +4,7 @@ A local terminal browser for saved Codex, Claude Code, OpenCode, OMP, and Cline
 sessions. Search and sort metadata, inspect recorded working directories, export
 lists, or resume a selected session in the terminal or, on macOS, in its desktop app.
 
-Current version: `v00.00.10`. See [CHANGELOG.md](CHANGELOG.md) for what changed.
+Current version: `v00.00.11`. See [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 ## Homebrew installation
 
@@ -100,8 +100,8 @@ currently running processes.
 
 The `Origin` column reports `CLI`, `Desktop`, `IDE`, `SDK`, or `Unknown` using
 explicit provider metadata: Codex `source`/`originator`, Claude Code
-`entrypoint`, and Cline `source` when recorded. A Codex Desktop `originator`
-takes precedence, because the app records its `source` as `vscode`. OMP sessions
+`entrypoint`, and Cline `source` when recorded. A Codex Desktop or
+terminal `originator` takes precedence, because both can record `source` as `vscode`. OMP sessions
 are always `CLI`, because OMP runs only in the terminal. OpenCode and older
 records without an explicit field show `Unknown`; the app never guesses from
 titles, directories, or installed applications. Origin is included in the
@@ -171,10 +171,13 @@ These commands **immediately launch an agent without the confirmation dialog**:
 
 ```sh
 sessions --tool codex --run 'Fix duplicate items in paginated responses'
+sessions --run inventory-api # newest session in a folder with this name
 sessions --last             # newest matching session in the current directory
 ```
 
-A title as the first argument also implies `--run`; use explicit listing flags
+`--run` accepts a session title, folder name, folder path, or ID. Exact matches come
+before partial ones, and the newest match wins. ID prefixes need at least eight
+characters. A name as the first argument also implies `--run`; use explicit listing flags
 when browsing. The selected tool runs with your normal credentials and project
 configuration and may read/write files or contact external services. Codex resume
 uses the current configured model/provider rather than necessarily retaining the
@@ -208,7 +211,8 @@ warnings are collapsed as they occur, and each collection retains at most 256
 warnings, including a suppression notice if that limit is reached. Claude Code titles
 are also read from the last 1 MiB of each transcript, where renames are appended; a
 title you chose takes precedence over Claude's generated one. CLI warnings
-are sanitized for terminal display. These limits do not make untrusted session
+are sanitized for terminal display. Files that were only partly read are counted in one
+line; use `--warnings` to list them. These limits do not make untrusted session
 stores safe.
 
 ## Privacy and exports

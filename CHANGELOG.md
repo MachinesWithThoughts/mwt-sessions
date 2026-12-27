@@ -2,6 +2,13 @@
 
 Notable changes in each version, newest first.
 
+## v00.00.11 - 2026-12-26
+
+- `--run` finds sessions by folder name, folder path, or ID as well as by title.
+- Show `CLI` for Codex terminal sessions that were labeled `IDE`.
+- Count session files that were only partly read in one warning line. `--warnings`
+  lists them.
+
 ## v00.00.10 - 2026-12-26
 
 - Choose **Desktop** (`d`) or **CLI** (`c`) in the resume dialog when a session can

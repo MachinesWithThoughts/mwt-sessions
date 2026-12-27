@@ -32,14 +32,15 @@ from pathlib import Path
 
 
 TOOLS = ("codex", "claude", "opencode", "omp", "cline")
-VERSION = "v00.00.10"
-BUILD_TIMESTAMP = "2026-12-26T23:51:25Z"
+VERSION = "v00.00.11"
+BUILD_TIMESTAMP = "2026-12-27T01:56:54Z"
 MAX_RECORD_BYTES = 1024 * 1024
 MAX_SCAN_BYTES = 16 * 1024 * 1024
 MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
 MAX_TITLE_TAIL_BYTES = 1024 * 1024
 MAX_METADATA_DEPTH = 32
 MAX_WARNINGS = 256
+READ_LIMIT_WARNING = "Stopped at metadata byte limit"
 
 TEXT_FIELDS = frozenset((
     "id", "session_id", "sessionId", "cwd", "directory", "project", "projectPath",
@@ -111,9 +112,9 @@ def origin_label(value):
 
 
 def codex_origin(metadata):
-    """Prefer an explicit Desktop originator; Codex Desktop records its source as vscode."""
+    """Prefer an explicit Desktop or CLI originator; both can record their source as vscode."""
     source, originator = (origin_label(metadata.get(field)) for field in ("source", "originator"))
-    return originator if originator == "Desktop" or source == "Unknown" else source
+    return originator if originator in ("Desktop", "CLI") or source == "Unknown" else source
 
 
 def cline_title(value, limit=0):
@@ -208,13 +209,13 @@ class Store:
                 while limit is None or count < limit:
                     remaining = MAX_SCAN_BYTES - consumed
                     if remaining <= 0:
-                        self.warn(f"Stopped at metadata scan byte limit in {path}")
+                        self.warn(f"{READ_LIMIT_WARNING} in {path}")
                         break
                     line = stream.readline(min(MAX_RECORD_BYTES, remaining) + 1)
                     if not line:
                         break
                     if len(line) > MAX_RECORD_BYTES or len(line) > remaining:
-                        self.warn(f"Stopped at metadata record/scan byte limit in {path}")
+                        self.warn(f"{READ_LIMIT_WARNING} in {path}")
                         break
                     count += 1
                     consumed += len(line)
@@ -772,6 +773,19 @@ def run_resume(command, directory, environment):
         return subprocess.run(["/bin/sh", *command], cwd=directory, env=environment, check=False)
 
 
+def print_warnings(store, args):
+    """Print warnings, with read-limit ones as a single line unless --warnings is given."""
+    limited = 0
+    for warning in store.warnings:
+        if warning.startswith(READ_LIMIT_WARNING) and not args.warnings:
+            limited += 1
+        else:
+            print(f"Warning: {clean(warning)}", file=sys.stderr)
+    if limited:
+        files = "1 large session file was" if limited == 1 else f"{limited} large session files were"
+        print(f"Warning: {files} only partly read, so some details may be missing. Use --warnings to list them.", file=sys.stderr)
+
+
 def run_named_session(store, args):
     name = args.run.strip().casefold()
     if not name:
@@ -780,8 +794,18 @@ def run_named_session(store, args):
     filters = copy(args)
     filters.limit = 0
     candidates = select(store, filters, sort="updated", descending=True)
-    exact = [s for s in candidates if s.title.strip().casefold() == name]
-    matches = exact or [s for s in candidates if name in s.title.casefold()]
+    folder = name.rstrip("/") or name
+
+    def exact(s):
+        directory = s.directory.casefold().rstrip("/")
+        return name in (s.id.casefold(), s.title.strip().casefold()) or folder in (directory, directory.rpartition("/")[2])
+
+    def partial(s):
+        # A short ID prefix would match too easily to launch an agent with.
+        return (name in s.title.casefold() or name in s.directory.casefold().rstrip("/").rpartition("/")[2]
+                or (len(name) >= 8 and s.id.casefold().startswith(name)))
+
+    matches = [s for s in candidates if exact(s)] or [s for s in candidates if partial(s)]
     if not matches:
         print(f"No session matching {clean(args.run)!r} within the current filters.", file=sys.stderr)
         return 1
@@ -1195,7 +1219,7 @@ def parser():
     modes.add_argument("--list", dest="mode", action="store_const", const="list", help="plain text session listing")
     modes.add_argument("--json", dest="mode", action="store_const", const="json", help="JSON array with full metadata")
     modes.add_argument("--tsv", dest="mode", action="store_const", const="tsv", help="tab-separated output")
-    modes.add_argument("--run", metavar="SESSION", help="resume the newest session matching this title, without opening the TUI")
+    modes.add_argument("--run", metavar="SESSION", help="resume the newest session with this title, folder name, or ID, without opening the TUI; exact matches come before partial ones")
     modes.add_argument("--last", action="store_true", help="resume the newest session in the current directory, without opening the TUI")
     p.set_defaults(mode="tui")
     p.add_argument("--launch", choices=("auto", "desktop", "cli"), default="auto", help="open resumed sessions in the desktop app or terminal; auto follows each session's origin, and the TUI lets you change it")
@@ -1204,6 +1228,7 @@ def parser():
     p.add_argument("--search", default="", help="match all words against tool, ID, directory, title and origin")
     p.add_argument("--sort", choices=("updated", "directory", "tool", "title", "id", "archived", "subagent", "source", "origin"), default="updated")
     p.add_argument("--limit", type=int, default=0, help="maximum displayed sessions; 0 means all")
+    p.add_argument("--warnings", action="store_true", help="list every large session file that was only partly read, instead of a count")
     statuses = p.add_mutually_exclusive_group()
     statuses.add_argument("--status", choices=("active", "archived", "all"), help="session archive filter (default: active)")
     statuses.add_argument("--archived", dest="status", action="store_const", const="archived", help="show only archived sessions")
@@ -1245,8 +1270,7 @@ def main(argv=None):
         p.error("TUI mode requires an interactive terminal; use --list, --json, or --tsv for noninteractive output")
     store = collect(args)
     if args.run is not None or args.last:
-        for warning in store.warnings:
-            print(f"Warning: {clean(warning)}", file=sys.stderr)
+        print_warnings(store, args)
         return run_last_session(store, args) if args.last else run_named_session(store, args)
     if args.mode == "tui":
         try:
@@ -1257,8 +1281,7 @@ def main(argv=None):
             return 1
     else:
         output(select(store, args, sort=args.sort), args)
-    for warning in store.warnings:
-        print(f"Warning: {clean(warning)}", file=sys.stderr)
+    print_warnings(store, args)
     return 0
 
 

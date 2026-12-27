@@ -632,7 +632,9 @@ class RecordTests(FixtureMixin, unittest.TestCase):
             conn.execute("INSERT INTO threads VALUES (?, ?, ?, ?)",
                          ("codex-db-cli", str(self.work), "cli", "codex-tui"))
             conn.execute("INSERT INTO threads VALUES (?, ?, ?, ?)",
-                         ("codex-db-ide", str(self.work), "vscode", "codex-tui"))
+                         ("codex-db-ide", str(self.work), "vscode", "codex_vscode"))
+            conn.execute("INSERT INTO threads VALUES (?, ?, ?, ?)",
+                         ("codex-db-tui", str(self.work), "vscode", "codex-tui"))
             conn.execute("INSERT INTO threads VALUES (?, ?, ?, ?)",
                          ("codex-db-desktop", str(self.work), "Codex Desktop", None))
             conn.execute("INSERT INTO threads VALUES (?, ?, ?, ?)",
@@ -667,6 +669,7 @@ class RecordTests(FixtureMixin, unittest.TestCase):
         expected = {
             ("codex", "codex-db-cli"): "CLI",
             ("codex", "codex-db-ide"): "IDE",
+            ("codex", "codex-db-tui"): "CLI",
             ("codex", "codex-db-desktop"): "Desktop",
             ("codex", "codex-app"): "Desktop",
             ("codex", "codex-rollout"): "CLI",
@@ -831,6 +834,49 @@ class RecordTests(FixtureMixin, unittest.TestCase):
 
 
 class CLITests(FixtureMixin, unittest.TestCase):
+    def test_run_matches_title_folder_and_id(self):
+        store = sessions.Store()
+        for sid, folder, title, updated in (
+            ("ses_metal0001", "/w/hello-world", "Swift Metal modes", 50),
+            ("ses_other0002", "/w/hello-world-2", "Notes on hello-world", 90),
+            ("ses_older0003", "/w/hello-world", "Older", 10),
+            ("ses_title0004", "/w/api", "Deploy", 20),
+        ):
+            store.add(sessions.Session("omp", sid, folder, title, updated))
+        for name, expected in (
+            ("hello-world", "ses_metal0001"),      # exact folder beats a newer partial match; newest wins
+            ("Hello-World/", "ses_metal0001"),
+            ("/w/hello-world", "ses_metal0001"),
+            ("deploy", "ses_title0004"),
+            ("SES_OLDER0003", "ses_older0003"),
+            ("ses_olde", "ses_older0003"),
+            ("hello", "ses_other0002"),            # newest partial match
+            ("metal", "ses_metal0001"),
+            ("ses_", None), ("w", "ses_other0002"), ("absent", None), ("/", None),
+        ):
+            args = sessions.parser().parse_args(["--run", name])
+            with self.subTest(name=name), mock.patch.object(sessions, "launch_session", return_value=0) as launch, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(sessions.run_named_session(store, args), 0 if expected else 1)
+                self.assertEqual(launch.call_args.args[0].id if expected else launch.called, expected or False)
+
+    def test_read_limit_warnings_are_summarized_unless_requested(self):
+        store = sessions.Store()
+        store.warn("Skipped malformed JSONL records in /w/bad.jsonl")
+        for count, flags, expected in (
+            (1, [], ["bad.jsonl", "1 large session file was"]),
+            (3, [], ["bad.jsonl", "3 large session files were"]),
+            (3, ["--warnings"], ["bad.jsonl", "/w/0.jsonl", "/w/1.jsonl", "/w/2.jsonl"]),
+        ):
+            for number in range(count):
+                store.warn(f"{sessions.READ_LIMIT_WARNING} in /w/{number}.jsonl")
+            with self.subTest(count=count, flags=flags), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                sessions.print_warnings(store, sessions.parser().parse_args(flags))
+                lines = stderr.getvalue().splitlines()
+                self.assertEqual(len(lines), len(expected))
+                for line, text in zip(lines, expected):
+                    self.assertIn(text, line)
+
     def test_warning_terminal_controls_are_cleaned_for_list_and_run_no_match(self):
         bad = self.roots["claude"] / "projects" / "bad\x1b[31m\rname" / "sessions-index.json"
         bad.parent.mkdir(parents=True)
