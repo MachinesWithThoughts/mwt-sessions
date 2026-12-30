@@ -2,6 +2,17 @@
 
 Notable changes in each version, newest first.
 
+## v00.00.13 - 2026-12-29
+
+- Stop warning when a session transcript reaches a read limit; keep the limits
+  and warnings for malformed or unreadable data. Remove the obsolete `--warnings`
+  option.
+
+## v00.00.12 - 2026-12-29
+
+- Run `sessions .` to resume the newest matching session in the current directory,
+  just like `sessions --last`.
+
 ## v00.00.11 - 2026-12-26
 
 - `--run` finds sessions by folder name, folder path, or ID as well as by title.

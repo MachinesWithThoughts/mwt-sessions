@@ -780,7 +780,7 @@ class RecordTests(FixtureMixin, unittest.TestCase):
                         rows = list(store.objects(path))
                         self.assertEqual(rows[0], {"id": "first"})
                         self.assertNotIn({"id": "after-limit"}, rows)
-                        self.assertTrue(store.warnings)
+                        self.assertEqual(store.warnings, [])
                         self.assertLess(len(rows), 7)
 
     def test_document_byte_limit(self):
@@ -834,6 +834,47 @@ class RecordTests(FixtureMixin, unittest.TestCase):
 
 
 class CLITests(FixtureMixin, unittest.TestCase):
+    def test_dot_resumes_latest_current_directory_session(self):
+        self.document(self.roots["claude"] / "projects/p/sessions-index.json", {"entries": [
+            {"sessionId": "older", "projectPath": str(self.work), "summary": "Earlier work", "modified": 10},
+            {"sessionId": "latest", "projectPath": str(self.work), "summary": "Latest", "modified": 20},
+            {"sessionId": "elsewhere", "projectPath": str(self.root), "summary": ".", "modified": 100},
+            {"sessionId": "child", "projectPath": str(self.work / "child"), "modified": 200},
+            {"sessionId": "agent", "projectPath": str(self.work), "modified": 300, "isSidechain": True},
+        ]})
+        transcript = self.jsonl(self.roots["omp"] / "sessions/p/current.jsonl", {
+            "type": "session", "id": "omp-current", "cwd": str(self.work), "title": "OMP current",
+        })
+        os.utime(transcript, (15, 15))
+        marker = self.root / "resumed.json"
+        for tool in ("claude", "omp2"):
+            self.recorder(self.root / "bin" / tool, marker)
+        for arguments, expected in (
+            (["."], ["--resume", "latest"]),
+            ([".", "--tool", "omp"], ["--resume", str(transcript)]),
+            ([".", "--search", "Earlier work"], ["--resume", "older"]),
+            ([".", "--limit", "1", "--sort", "title"], ["--resume", "latest"]),
+            (["--last"], ["--resume", "latest"]),
+            (["Latest"], ["--resume", "latest"]),
+        ):
+            marker.unlink(missing_ok=True)
+            with self.subTest(arguments=arguments), contextlib.chdir(self.work), \
+                    mock.patch.object(sessions.shutil, "which", side_effect=lambda tool: str(self.root / "bin" / tool)), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(sessions.main(arguments + self.flags), 0)
+                recorded = self.read_marker(marker)
+                self.assertEqual(recorded["cwd"], str(self.work))
+                self.assertEqual(recorded["argv"], expected)
+
+    def test_dot_does_not_fall_back_to_another_directory(self):
+        self.document(self.roots["claude"] / "projects/p/sessions-index.json", {"entries": [
+            {"sessionId": "elsewhere", "projectPath": str(self.root), "summary": ".", "modified": 100},
+        ]})
+        with contextlib.chdir(self.work), contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(sessions.main(["."] + self.flags), 1)
+        self.assertIn("No session for current directory", stderr.getvalue())
+        self.assertIn(str(self.work), stderr.getvalue())
+
     def test_run_matches_title_folder_and_id(self):
         store = sessions.Store()
         for sid, folder, title, updated in (
@@ -860,22 +901,25 @@ class CLITests(FixtureMixin, unittest.TestCase):
                 self.assertEqual(sessions.run_named_session(store, args), 0 if expected else 1)
                 self.assertEqual(launch.call_args.args[0].id if expected else launch.called, expected or False)
 
-    def test_read_limit_warnings_are_summarized_unless_requested(self):
-        store = sessions.Store()
-        store.warn("Skipped malformed JSONL records in /w/bad.jsonl")
-        for count, flags, expected in (
-            (1, [], ["bad.jsonl", "1 large session file was"]),
-            (3, [], ["bad.jsonl", "3 large session files were"]),
-            (3, ["--warnings"], ["bad.jsonl", "/w/0.jsonl", "/w/1.jsonl", "/w/2.jsonl"]),
-        ):
-            for number in range(count):
-                store.warn(f"{sessions.READ_LIMIT_WARNING} in /w/{number}.jsonl")
-            with self.subTest(count=count, flags=flags), contextlib.redirect_stderr(io.StringIO()) as stderr:
-                sessions.print_warnings(store, sessions.parser().parse_args(flags))
-                lines = stderr.getvalue().splitlines()
-                self.assertEqual(len(lines), len(expected))
-                for line, text in zip(lines, expected):
-                    self.assertIn(text, line)
+    def test_partial_transcripts_do_not_warn_when_listing_or_resuming(self):
+        self.jsonl(self.roots["claude"] / "projects/p/partial.jsonl",
+                   {"cwd": str(self.work)}, {"message": {"content": "x" * 400}})
+        marker = self.root / "resumed.json"
+        launcher = self.recorder(self.root / "bin" / "claude", marker)
+        for mode, expected in ((["--list"], 0), (["--run", "absent"], 1), (["."], 0)):
+            with self.subTest(mode=mode), contextlib.chdir(self.work), \
+                    mock.patch.multiple(sessions, MAX_RECORD_BYTES=256, MAX_SCAN_BYTES=1024), \
+                    mock.patch.object(sessions.shutil, "which", return_value=str(launcher)), \
+                    contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(sessions.main(mode + self.flags), expected)
+                self.assertNotIn("Warning:", stderr.getvalue())
+                if mode == ["--list"]:
+                    self.assertIn("partial", stdout.getvalue())
+                elif mode == ["."]:
+                    self.assertEqual(self.read_marker(marker)["argv"], ["--resume", "partial"])
+                else:
+                    self.assertIn("No session matching", stderr.getvalue())
 
     def test_warning_terminal_controls_are_cleaned_for_list_and_run_no_match(self):
         bad = self.roots["claude"] / "projects" / "bad\x1b[31m\rname" / "sessions-index.json"

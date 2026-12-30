@@ -32,15 +32,14 @@ from pathlib import Path
 
 
 TOOLS = ("codex", "claude", "opencode", "omp", "cline")
-VERSION = "v00.00.11"
-BUILD_TIMESTAMP = "2026-12-27T01:56:54Z"
+VERSION = "v00.00.13"
+BUILD_TIMESTAMP = "2026-12-29T01:17:35Z"
 MAX_RECORD_BYTES = 1024 * 1024
 MAX_SCAN_BYTES = 16 * 1024 * 1024
 MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
 MAX_TITLE_TAIL_BYTES = 1024 * 1024
 MAX_METADATA_DEPTH = 32
 MAX_WARNINGS = 256
-READ_LIMIT_WARNING = "Stopped at metadata byte limit"
 
 TEXT_FIELDS = frozenset((
     "id", "session_id", "sessionId", "cwd", "directory", "project", "projectPath",
@@ -209,13 +208,11 @@ class Store:
                 while limit is None or count < limit:
                     remaining = MAX_SCAN_BYTES - consumed
                     if remaining <= 0:
-                        self.warn(f"{READ_LIMIT_WARNING} in {path}")
                         break
                     line = stream.readline(min(MAX_RECORD_BYTES, remaining) + 1)
                     if not line:
                         break
                     if len(line) > MAX_RECORD_BYTES or len(line) > remaining:
-                        self.warn(f"{READ_LIMIT_WARNING} in {path}")
                         break
                     count += 1
                     consumed += len(line)
@@ -773,17 +770,10 @@ def run_resume(command, directory, environment):
         return subprocess.run(["/bin/sh", *command], cwd=directory, env=environment, check=False)
 
 
-def print_warnings(store, args):
-    """Print warnings, with read-limit ones as a single line unless --warnings is given."""
-    limited = 0
+def print_warnings(store):
+    """Print metadata warnings safely for terminal display."""
     for warning in store.warnings:
-        if warning.startswith(READ_LIMIT_WARNING) and not args.warnings:
-            limited += 1
-        else:
-            print(f"Warning: {clean(warning)}", file=sys.stderr)
-    if limited:
-        files = "1 large session file was" if limited == 1 else f"{limited} large session files were"
-        print(f"Warning: {files} only partly read, so some details may be missing. Use --warnings to list them.", file=sys.stderr)
+        print(f"Warning: {clean(warning)}", file=sys.stderr)
 
 
 def run_named_session(store, args):
@@ -1212,7 +1202,7 @@ def tui(store, args):
 
 def parser():
     home = Path.home()
-    p = argparse.ArgumentParser(description="List saved local Codex, Claude Code, OpenCode, OMP and Cline sessions and their working directories.", epilog="A name as the first argument implies --run NAME. Examples: ./mwt-sessions.py 'project name'; ./mwt-sessions.py --tui; ./mwt-sessions.py --tool cline --json")
+    p = argparse.ArgumentParser(description="List saved local Codex, Claude Code, OpenCode, OMP and Cline sessions and their working directories.", epilog="A name as the first argument implies --run NAME; . implies --last. Examples: ./mwt-sessions.py .; ./mwt-sessions.py 'project name'; ./mwt-sessions.py --tui; ./mwt-sessions.py --tool cline --json")
     p.add_argument("--version", action="version", version=build_label())
     modes = p.add_mutually_exclusive_group()
     modes.add_argument("--tui", dest="mode", action="store_const", const="tui", help="interactive terminal browser (default)")
@@ -1228,7 +1218,6 @@ def parser():
     p.add_argument("--search", default="", help="match all words against tool, ID, directory, title and origin")
     p.add_argument("--sort", choices=("updated", "directory", "tool", "title", "id", "archived", "subagent", "source", "origin"), default="updated")
     p.add_argument("--limit", type=int, default=0, help="maximum displayed sessions; 0 means all")
-    p.add_argument("--warnings", action="store_true", help="list every large session file that was only partly read, instead of a count")
     statuses = p.add_mutually_exclusive_group()
     statuses.add_argument("--status", choices=("active", "archived", "all"), help="session archive filter (default: active)")
     statuses.add_argument("--archived", dest="status", action="store_const", const="archived", help="show only archived sessions")
@@ -1259,7 +1248,9 @@ def parser():
 def main(argv=None):
     p = parser()
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and not argv[0].startswith("-"):
+    if argv and argv[0] == ".":
+        argv[0] = "--last"
+    elif argv and not argv[0].startswith("-"):
         argv.insert(0, "--run")
     args = p.parse_args(argv)
     if args.limit < 0:
@@ -1270,7 +1261,7 @@ def main(argv=None):
         p.error("TUI mode requires an interactive terminal; use --list, --json, or --tsv for noninteractive output")
     store = collect(args)
     if args.run is not None or args.last:
-        print_warnings(store, args)
+        print_warnings(store)
         return run_last_session(store, args) if args.last else run_named_session(store, args)
     if args.mode == "tui":
         try:
@@ -1281,7 +1272,7 @@ def main(argv=None):
             return 1
     else:
         output(select(store, args, sort=args.sort), args)
-    print_warnings(store, args)
+    print_warnings(store)
     return 0
 
 

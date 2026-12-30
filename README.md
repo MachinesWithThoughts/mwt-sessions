@@ -4,7 +4,7 @@ A local terminal browser for saved Codex, Claude Code, OpenCode, OMP, and Cline
 sessions. Search and sort metadata, inspect recorded working directories, export
 lists, or resume a selected session in the terminal or, on macOS, in its desktop app.
 
-Current version: `v00.00.11`. See [CHANGELOG.md](CHANGELOG.md) for what changed.
+Current version: `v00.00.13`. See [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 ## Homebrew installation
 
@@ -173,11 +173,13 @@ These commands **immediately launch an agent without the confirmation dialog**:
 sessions --tool codex --run 'Fix duplicate items in paginated responses'
 sessions --run inventory-api # newest session in a folder with this name
 sessions --last             # newest matching session in the current directory
+sessions .                  # shortcut for --last
 ```
 
 `--run` accepts a session title, folder name, folder path, or ID. Exact matches come
 before partial ones, and the newest match wins. ID prefixes need at least eight
-characters. A name as the first argument also implies `--run`; use explicit listing flags
+characters. A name as the first argument also implies `--run`; a lone `.` as the
+first argument implies `--last`, honoring the same filters. Use explicit listing flags
 when browsing. The selected tool runs with your normal credentials and project
 configuration and may read/write files or contact external services. Codex resume
 uses the current configured model/provider rather than necessarily retaining the
@@ -202,8 +204,8 @@ preserved. Keep your `PATH` and installed agent executables trusted.
 ## Input limits and warnings
 
 JSONL readers limit each record to 1 MiB and each file's decompressed scan to
-16 MiB, including gzip archives. They stop with a warning when a byte limit is
-reached, so sessions beyond that point may not appear. JSON documents larger than
+16 MiB, including gzip archives. They stop silently when a byte limit is reached,
+so metadata or sessions beyond that point may be missing. JSON documents larger than
 16 MiB are skipped with a warning. Records with invalid known metadata field or
 container types are skipped with warnings while healthy records continue to be
 collected. Validated metadata is limited to 32 levels of nesting. Duplicate
@@ -211,8 +213,7 @@ warnings are collapsed as they occur, and each collection retains at most 256
 warnings, including a suppression notice if that limit is reached. Claude Code titles
 are also read from the last 1 MiB of each transcript, where renames are appended; a
 title you chose takes precedence over Claude's generated one. CLI warnings
-are sanitized for terminal display. Files that were only partly read are counted in one
-line; use `--warnings` to list them. These limits do not make untrusted session
+are sanitized for terminal display. These limits do not make untrusted session
 stores safe.
 
 ## Privacy and exports
