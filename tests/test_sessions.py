@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -85,6 +86,112 @@ class FixtureMixin:
 
 
 class LaunchTests(FixtureMixin, unittest.TestCase):
+    def test_windows_launcher_suffixes_select_the_right_context(self):
+        cases = {
+            "CoDeX.CMD": "CODEX_HOME", "claude.EXE": "CLAUDE_CONFIG_DIR",
+            "opencode.ps1": "XDG_DATA_HOME", "OMP2.bat": "PI_CODING_AGENT_DIR",
+            "cline.COM": "CLINE_DATA_DIR",
+        }
+        for filename, variable in cases.items():
+            with self.subTest(filename=filename), mock.patch.object(sessions, "sys", types.SimpleNamespace(platform="win32")):
+                expression, _ = sessions.launch_context(
+                    ["C:\\Tools\\" + filename, "resume", "safe-id"], self.work, {variable: "selected-store"})
+                self.assertIn("$env:" + variable + " = 'selected-store'", expression)
+                self.assertIn("C:\\Tools\\" + filename, expression)
+        with self.assertRaisesRegex(ValueError, "Unsupported session launcher"):
+            sessions.launch_context(["C:\\Tools\\unrecognized.CMD"], self.work, {})
+
+    def test_windows_save_uses_powershell_encoding_without_unix_permissions(self):
+        with mock.patch.object(sessions, "sys", types.SimpleNamespace(platform="win32")), \
+                mock.patch.object(sessions.os, "fchmod", side_effect=AssertionError("Unix-only permission call")):
+            saved = sessions.save_launch_script("Write-Output 'caf\u00e9'\n")
+        self.addCleanup(saved.unlink, missing_ok=True)
+        self.assertEqual(saved.suffix, ".ps1")
+        self.assertTrue(saved.read_bytes().startswith(b"\xef\xbb\xbf"))
+        self.assertEqual(saved.read_text(encoding="utf-8-sig"), "Write-Output 'caf\u00e9'\n")
+
+    def test_failed_save_removes_partial_script(self):
+        created = []
+        original = tempfile.mkstemp
+        def capture(*args, **kwargs):
+            descriptor, name = original(*args, **kwargs)
+            created.append(Path(name))
+            return descriptor, name
+        with mock.patch.object(sessions.tempfile, "mkstemp", side_effect=capture), \
+                self.assertRaises(UnicodeError):
+            sessions.save_launch_script("invalid surrogate: \ud800")
+        self.assertEqual(len(created), 1)
+        self.assertFalse(created[0].exists())
+
+    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell is required for execution coverage")
+    def test_powershell_copy_and_save_preserve_arguments_and_restore_context(self):
+        work = self.root / "work [literal]; caf\u00e9 'quoted'"
+        work.mkdir()
+        cases = {
+            "codex.CMD": ({"CODEX_HOME": "chosen 'store'"}, {}),
+            "OMP2.EXE": ({"PI_CODING_AGENT_DIR": "chosen-agent"}, {"OMP_PROFILE": "wrong", "PI_PROFILE": "wrong-too"}),
+            "cline.BAT": ({"CLINE_DIR": "chosen-cline", "CLINE_DATA_DIR": "chosen-data"},
+                          {"CLINE_SESSION_DATA_DIR": "wrong-sessions", "CLINE_DB_DATA_DIR": "wrong-db"}),
+        }
+        quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+        for filename, (selected, inherited) in cases.items():
+            with self.subTest(filename=filename):
+                marker, after = self.root / "child.json", self.root / "parent.json"
+                launcher = self.recorder(self.root / "bin" / filename, marker)
+                arguments = ["resume", "id 'quoted'; $(throw 'injected') & < >", "caf\u00e9"]
+                environment = dict(os.environ, **inherited, SECRET="not-to-be-serialized")
+                for name in selected:
+                    environment[name] = "original-" + name
+                with mock.patch.object(sessions, "sys", types.SimpleNamespace(platform="win32")):
+                    expression, script = sessions.launch_context([str(launcher), *arguments], work, selected)
+                    saved = sessions.save_launch_script(script)
+                self.addCleanup(saved.unlink, missing_ok=True)
+                self.assertNotIn("not-to-be-serialized", expression + script)
+                report = "@{cwd=(Get-Location).Path"
+                for name in (*selected, *inherited):
+                    report += "; " + name + "=$env:" + name
+                report += "} | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath " + quote(after)
+                result = subprocess.run([shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-Command",
+                                         expression + "; " + report], cwd=self.root, env=environment,
+                                        text=True, capture_output=True, timeout=15, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                parent = json.loads(after.read_text(encoding="utf-8-sig"))
+                self.assertEqual(parent["cwd"], str(self.root))
+                for name in (*selected, *inherited):
+                    self.assertEqual(parent[name], environment[name])
+                for invocation in (None, [shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-File", str(saved)]):
+                    if invocation:
+                        result = subprocess.run(invocation, cwd=self.root, env=environment,
+                                                text=True, capture_output=True, timeout=15, check=False)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    child = self.read_marker(marker)
+                    self.assertEqual(child["cwd"], str(work))
+                    self.assertEqual(child["argv"], arguments)
+                    for name, value in selected.items():
+                        self.assertEqual(child["env"][name], value)
+                    for name in inherited:
+                        self.assertNotIn(name, child["env"])
+                    self.assertEqual(child["env"]["SECRET"], "not-to-be-serialized")
+
+    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell is required for execution coverage")
+    def test_powershell_missing_directory_does_not_launch_or_change_parent(self):
+        marker = self.root / "must-not-launch.json"
+        launcher = self.recorder(self.root / "bin" / "codex.CMD", marker)
+        after = self.root / "failure-context.json"
+        with mock.patch.object(sessions, "sys", types.SimpleNamespace(platform="win32")):
+            expression, _ = sessions.launch_context([str(launcher), "resume", "id"], self.root / "missing", {"CODEX_HOME": "changed"})
+        quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+        wrapper = ("$caught=$false; try { " + expression + " } catch { $caught=$true }; "
+                   "@{caught=$caught;cwd=(Get-Location).Path;home=$env:CODEX_HOME} | ConvertTo-Json -Compress | "
+                   "Set-Content -Encoding utf8 -LiteralPath " + quote(after))
+        result = subprocess.run([shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-Command", wrapper],
+                                cwd=self.root, env=dict(os.environ, CODEX_HOME="original"),
+                                text=True, capture_output=True, timeout=15, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(marker.exists())
+        self.assertEqual(json.loads(after.read_text(encoding="utf-8-sig")),
+                         {"caught": True, "cwd": str(self.root), "home": "original"})
+
     def test_relative_path_launcher_is_anchored_before_chdir(self):
         origin = self.root / "origin"
         origin.mkdir()
@@ -516,6 +623,33 @@ class LaunchTests(FixtureMixin, unittest.TestCase):
 
 
 class RecordTests(FixtureMixin, unittest.TestCase):
+    def test_opencode_missing_optional_tables_do_not_warn(self):
+        for table in ("session", "session_v2"):
+            with self.subTest(table=table):
+                db = self.roots["opencode"] / "opencode.db"
+                db.unlink(missing_ok=True)
+                with contextlib.closing(sqlite3.connect(db)) as connection, connection:
+                    connection.execute(f'CREATE TABLE "{table}" (id TEXT, directory TEXT, title TEXT)')
+                    connection.execute(f'INSERT INTO "{table}" VALUES (?, ?, ?)', ("existing", str(self.work), "Healthy session"))
+                store = sessions.Store()
+                store.opencode(self.roots["opencode"])
+                self.assertEqual(set(store.sessions), {("opencode", "existing")})
+                self.assertEqual(store.warnings, [])
+
+    def test_opencode_incompatible_existing_table_still_warns(self):
+        db = self.roots["opencode"] / "opencode.db"
+        with contextlib.closing(sqlite3.connect(db)) as connection, connection:
+            connection.execute('CREATE TABLE session (id TEXT, directory TEXT)')
+            connection.execute('INSERT INTO session VALUES (?, ?)', ("healthy", str(self.work)))
+            connection.execute('CREATE TABLE session_v2 (id TEXT)')
+        store = sessions.Store()
+        store.opencode(self.roots["opencode"])
+        self.assertEqual(set(store.sessions), {("opencode", "healthy")})
+        self.assertTrue(any("Unsupported session_v2 schema" in warning for warning in store.warnings))
+        required = sessions.Store()
+        self.assertEqual(list(required.rows(db, "threads", ("id", "cwd"), ("id", "cwd"))), [])
+        self.assertTrue(any("Unsupported threads schema" in warning for warning in required.warnings))
+
     def test_timestamp_rejects_nonfinite_and_malformed_values(self):
         for value in (float("nan"), float("inf"), -float("inf"), "NaN", "Infinity", [], {}):
             with self.subTest(value=value):

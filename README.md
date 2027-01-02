@@ -4,7 +4,7 @@ A local terminal browser for saved Codex, Claude Code, OpenCode, OMP, and Cline
 sessions. Search and sort metadata, inspect recorded working directories, export
 lists, or resume a selected session in the terminal or, on macOS, in its desktop app.
 
-Current version: `v00.00.13`. See [CHANGELOG.md](CHANGELOG.md) for what changed.
+Current version: `v00.00.14`. See [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 ## Homebrew installation
 
@@ -185,23 +185,53 @@ configuration and may read/write files or contact external services. Codex resum
 uses the current configured model/provider rather than necessarily retaining the
 saved session's settings.
 
-COPY produces a fully shell-quoted launch expression that changes to the recorded
+COPY produces a shell-quoted launch expression that changes to the recorded
 working directory and runs the command shown, with the relevant environment
-overrides and removals. SAVE uses the same launch context in a unique executable
-shell script (`mwt-sessions-*.sh`) in the standard temporary directory, with private
-`0700` permissions. Both preserve tool-specific settings, including removal of
+overrides and removals. On macOS/Linux, SAVE uses the same context in a unique
+executable script (`mwt-sessions-*.sh`) with private `0700` permissions. On Windows,
+COPY uses PowerShell and SAVE writes a UTF-8 PowerShell script
+(`mwt-sessions-*.ps1`) in the standard temporary directory, using Windows file
+access controls rather than Unix permissions. Both preserve tool-specific
+settings, including removal of
 inherited OMP profile variables when required; neither dumps your environment or
 copies unrelated secrets. Cline component overrides that were absent when the
 command was prepared are explicitly unset, so a later shell cannot silently
 select a different store. Environment setup uses shell built-ins, not an `env`
 executable looked up inside the project. Other environment settings are inherited
-when the command or script is run. Delete saved launchers when no longer needed.
+when the command or script is run. The PowerShell expression stops before launching
+if the working directory is unavailable, and restores the calling shell's
+working directory and provider environment afterward. Delete saved launchers
+when no longer needed.
+
+### Windows source checkout
+
+From PowerShell, run the source with Python 3.11 or newer through uv:
+
+```powershell
+uv run .\mwt-sessions.py
+uv run .\mwt-sessions.py --list
+```
+
+Package-manager launchers such as `codex.CMD` and mixed-case `.exe` names are
+recognized. COPY is a PowerShell expression; saved `.ps1` files are subject to
+your normal PowerShell execution policy. The app does not weaken that policy.
+PowerShell generation and execution are tested using PowerShell 7 on Linux;
+native Windows batch-launch execution still needs Windows validation.
+
+Each agent CLI must also work independently. Codex errors about a missing daemon
+or an untrusted mount point come from Codex's installation, not the session
+browser. This release does not repair that installation or automatically bypass
+the daemon.
 
 Executable lookup is anchored to an absolute path before changing directories,
 including when `PATH` contains relative entries; the selected symlink pathname is
 preserved. Keep your `PATH` and installed agent executables trusted.
 
 ## Input limits and warnings
+
+OpenCode stores may contain `session`, `session_v2`, or both. Missing optional
+tables are skipped normally; existing tables with incompatible required columns
+still produce warnings. No database is modified to address a schema warning.
 
 JSONL readers limit each record to 1 MiB and each file's decompressed scan to
 16 MiB, including gzip archives. They stop silently when a byte limit is reached,

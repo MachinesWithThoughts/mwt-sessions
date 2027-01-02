@@ -13,6 +13,7 @@ import errno
 import gzip
 import json
 import math
+import ntpath
 import os
 import re
 import shlex
@@ -32,8 +33,8 @@ from pathlib import Path
 
 
 TOOLS = ("codex", "claude", "opencode", "omp", "cline")
-VERSION = "v00.00.13"
-BUILD_TIMESTAMP = "2026-12-29T01:17:35Z"
+VERSION = "v00.00.14"
+BUILD_TIMESTAMP = "2027-01-02T05:22:41Z"
 MAX_RECORD_BYTES = 1024 * 1024
 MAX_SCAN_BYTES = 16 * 1024 * 1024
 MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
@@ -262,12 +263,14 @@ class Store:
             self.warn(f"Cannot read {path}: {exc}")
             return {}
 
-    def rows(self, path, table, required, fields):
+    def rows(self, path, table, required, fields, *, optional=False):
         """Open SQLite read-only, including WAL data; tolerate optional schema fields."""
         try:
             with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
                 conn.row_factory = sqlite3.Row
                 columns = {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
+                if optional and not columns:
+                    return
                 if not set(required) <= columns:
                     raise sqlite3.DatabaseError(f"Unsupported {table} schema")
                 selected = ", ".join(f'"{field}"' for field in fields if field in columns)
@@ -367,7 +370,7 @@ class Store:
             # tables because upgrades may leave records in either one; add()
             # deduplicates overlapping IDs and keeps the richest metadata.
             for table in ("session", "session_v2"):
-                for row in self.rows(db, table, ("id", "directory"), fields):
+                for row in self.rows(db, table, ("id", "directory"), fields, optional=True):
                     self.add(Session("opencode", row["id"], row.get("directory") or "", row.get("title") or "", timestamp(row.get("time_updated") or row.get("time_created")), bool(row.get("time_archived")), bool(row.get("parent_id")), str(db)))
         for path in (root / "storage" / "session").rglob("*.json"):
             row = self.document(path)
@@ -736,7 +739,9 @@ def prepare_launch(session, args, target=None):
 
 def launch_context(command, directory, environment):
     """Serialize only the tool's launch context, never inherited credentials."""
-    launcher = Path(command[0]).name
+    # Windows resolves package-manager commands to wrappers such as codex.CMD.
+    # Normalize the suffix before selecting the provider-specific environment.
+    launcher = ntpath.splitext(ntpath.basename(command[0]))[0].casefold()
     keys = {
         "codex": ("CODEX_HOME",),
         "open": (),
@@ -744,12 +749,32 @@ def launch_context(command, directory, environment):
         "opencode": ("XDG_DATA_HOME",),
         "omp2": ("PI_CODING_AGENT_DIR",),
         "cline": ("CLINE_DIR", "CLINE_DATA_DIR", "CLINE_SESSION_DATA_DIR", "CLINE_DB_DATA_DIR"),
-    }[launcher]
-    # Shell built-ins avoid another PATH lookup after entering the project.
-    steps = [f"cd {shlex.quote(str(directory))}"]
+    }.get(launcher)
+    if keys is None:
+        raise ValueError(f"Unsupported session launcher: {clean(launcher)}")
     removed = [key for key in keys if key not in environment]
     if launcher == "omp2":
         removed.extend(("OMP_PROFILE", "PI_PROFILE"))
+    if sys.platform == "win32":
+        def quote(value):
+            return "'" + str(value).replace("'", "''") + "'"
+
+        changed = list(dict.fromkeys((*keys, *removed)))
+        names = "@(" + ", ".join(quote(key) for key in changed) + ")"
+        # A pasted expression must not launch in the wrong folder or leave its
+        # provider environment in the caller's PowerShell session.
+        setup = ["$mwtLocation = Get-Location", "$mwtEnvironment = @{}",
+                 f"foreach ($mwtKey in {names}) {{ $mwtEnvironment[$mwtKey] = [Environment]::GetEnvironmentVariable($mwtKey, 'Process') }}"]
+        steps = [f"Set-Location -LiteralPath {quote(directory)} -ErrorAction Stop"]
+        steps.extend(f"Remove-Item Env:{key} -ErrorAction SilentlyContinue" for key in removed)
+        steps.extend(f"$env:{key} = {quote(environment[key])}" for key in keys if key in environment)
+        steps.append("& " + " ".join(quote(value) for value in command))
+        restore = f"foreach ($mwtKey in {names}) {{ [Environment]::SetEnvironmentVariable($mwtKey, $mwtEnvironment[$mwtKey], 'Process') }}; Set-Location -LiteralPath $mwtLocation.Path -ErrorAction Stop"
+        expression = "& { " + "; ".join(setup) + "; try { " + "; ".join(steps) + " } finally { " + restore + " } }"
+        return expression, expression + "\n"
+
+    # Shell built-ins avoid another PATH lookup after entering the project.
+    steps = [f"cd {shlex.quote(str(directory))}"]
     if removed:
         steps.append("unset " + " ".join(removed))
     assignments = [f"{key}={environment[key]}" for key in keys if key in environment]
@@ -758,6 +783,22 @@ def launch_context(command, directory, environment):
     steps.append("exec " + shlex.join(command))
     expression = "(" + " && ".join(steps) + ")"
     return expression, "#!/bin/sh\n" + expression + "\n"
+
+
+def save_launch_script(script):
+    """Write the platform's script format without assuming Unix file permissions."""
+    windows = sys.platform == "win32"
+    descriptor, name = tempfile.mkstemp(prefix="mwt-sessions-", suffix=".ps1" if windows else ".sh")
+    path = Path(name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8-sig" if windows else "utf-8", newline="\n") as stream:
+            if not windows:
+                os.fchmod(stream.fileno(), 0o700)
+            stream.write(script)
+    except (OSError, UnicodeError):
+        path.unlink(missing_ok=True)
+        raise
+    return path
 
 
 def run_resume(command, directory, environment):
@@ -944,12 +985,8 @@ def create_tui_app(store, args):
                     self.notify("Command copied to clipboard.")
             elif event.button.id == "launch-save":
                 try:
-                    fd, name = tempfile.mkstemp(prefix="mwt-sessions-", suffix=".sh")
-                    path = Path(name)
-                    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                        os.fchmod(stream.fileno(), 0o700)
-                        stream.write(self.script)
-                except OSError as exc:
+                    path = save_launch_script(self.script)
+                except (OSError, UnicodeError) as exc:
                     self.notify(str(exc), title="Cannot save command", severity="error")
                 else:
                     self.notify(f"Saved {path}", timeout=8)

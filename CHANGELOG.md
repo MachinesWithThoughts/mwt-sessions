@@ -2,6 +2,19 @@
 
 Notable changes in each version, newest first.
 
+## v00.00.14 - 2027-01-01
+
+- Recognize Windows package-manager launchers such as `codex.CMD` without crashing
+  the resume dialog.
+- Use PowerShell for Windows COPY/SAVE commands, including quoted paths and
+  arguments, restored shell context, and stopping on a missing working directory.
+- Save Windows launchers as UTF-8 `.ps1` files without Unix-only permission calls;
+  keep executable private `.sh` files on macOS/Linux.
+- Skip missing optional OpenCode session tables without reporting an unsupported
+  schema; continue warning about incompatible tables that actually exist.
+- Native Windows batch execution still requires Windows validation. This release
+  does not repair Codex daemon installation or Windows mount-point errors.
+
 ## v00.00.13 - 2026-12-29
 
 - Stop warning when a session transcript reaches a read limit; keep the limits
